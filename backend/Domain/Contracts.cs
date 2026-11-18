@@ -16,7 +16,9 @@ public record SchnorrProofDto(
     string ChallengeHex,
     string ResponseZHex,
     string NullifierHash,
-    long EpochBucket);
+    long EpochBucket,
+    EcPointDto? NullifierPoint = null,
+    EcPointDto? CommitmentR2 = null);
 
 public record TelemetryPacketDto(
     string HexId,

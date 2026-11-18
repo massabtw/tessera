@@ -122,15 +122,22 @@ export default function FieldSensorModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const wasOpenRef = useRef<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
+  const submitEpochRef = useRef<number>(0);
 
   // Initialize cryptographic key on client mount
   useEffect(() => {
     setSecretKeyX(randomScalar());
   }, []);
 
-  // Sync default hexId only when modal transitions to open
+  // Sync default hexId and clear stale receipt state when modal transitions to open
   useEffect(() => {
     if (open && !wasOpenRef.current) {
+      submitEpochRef.current += 1;
+      setIngestResult(null);
+      setSubmitError(null);
+      setLastPacket(null);
+      setLastCanonical(null);
       if (defaultHexId) {
         setSelectedHexId(defaultHexId);
       } else if (hexCells.length > 0) {
@@ -138,6 +145,8 @@ export default function FieldSensorModal({
           hexCells.some((h) => h.hexId === prev) ? prev : hexCells[0].hexId
         );
       }
+    } else if (!open && wasOpenRef.current) {
+      submitEpochRef.current += 1;
     }
     wasOpenRef.current = open;
   }, [open, defaultHexId, hexCells]);
@@ -158,20 +167,30 @@ export default function FieldSensorModal({
   }, [pois, targetHex.hexId]);
 
   const regenerateGeoNoise = useCallback(() => {
-    setLaplaceOffset(
-      applyPlanarLaplace(
-        targetHex.centerLat,
-        targetHex.centerLon,
-        DEFAULT_GEO_EPSILON
-      )
-    );
+    try {
+      setLaplaceOffset(
+        applyPlanarLaplace(
+          targetHex.centerLat,
+          targetHex.centerLon,
+          DEFAULT_GEO_EPSILON
+        )
+      );
+    } catch {
+      setLaplaceOffset(
+        applyPlanarLaplace(
+          CURITIBA_FALLBACK.lat,
+          CURITIBA_FALLBACK.lon,
+          DEFAULT_GEO_EPSILON
+        )
+      );
+    }
   }, [targetHex.centerLat, targetHex.centerLon]);
 
   useEffect(() => {
     if (open) {
       regenerateGeoNoise();
     }
-  }, [open, targetHex.hexId, regenerateGeoNoise]);
+  }, [open, regenerateGeoNoise]);
 
   // Synthetic 16 Hz / streaming waveform loop
   useEffect(() => {
@@ -201,6 +220,10 @@ export default function FieldSensorModal({
       return;
     }
 
+    deviceBufferRef.current = new Array<number>(64).fill(9.81);
+    setDeviceSampleCount(0);
+    setAccel64([...deviceBufferRef.current]);
+
     let active = true;
     const handleMotion = (event: DeviceMotionEvent) => {
       if (!active) return;
@@ -210,8 +233,11 @@ export default function FieldSensorModal({
       const y = acc.y ?? 0;
       const z = acc.z ?? 9.81;
       const mag = Math.hypot(x, y, z);
+      const clampedMag = Number.isFinite(mag)
+        ? Math.min(1e4, Math.max(-1e4, mag))
+        : 9.81;
       const buf = deviceBufferRef.current;
-      buf.push(Number.isFinite(mag) ? mag : 9.81);
+      buf.push(clampedMag);
       if (buf.length > 64) buf.shift();
       setDeviceSampleCount((c) => c + 1);
       setAccel64([...buf]);
@@ -274,137 +300,162 @@ export default function FieldSensorModal({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const width = canvas.clientWidth || 520;
-    const height = canvas.clientHeight || 190;
-    if (canvas.width !== Math.floor(width * dpr)) {
-      canvas.width = Math.floor(width * dpr);
-    }
-    if (canvas.height !== Math.floor(height * dpr)) {
-      canvas.height = Math.floor(height * dpr);
-    }
+    const drawSpectrum = () => {
+      const dpr = window.devicePixelRatio || 1;
+      const width = canvas.clientWidth || 520;
+      const height = canvas.clientHeight || 190;
+      if (width < 48 || height < 48) return;
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, height);
-
-    // Background grid
-    ctx.fillStyle = "#090B10";
-    ctx.fillRect(0, 0, width, height);
-
-    const plotTop = 36;
-    const plotBottom = height - 22;
-    const plotHeight = plotBottom - plotTop;
-    const padX = 12;
-    const plotWidth = width - padX * 2;
-
-    // Band highlight zones (64 bars representing 32 bins interpolated across 0..8 Hz)
-    const barCount = 64;
-    const barSlot = plotWidth / barCount;
-
-    // Step band 0.5 - 2.25 Hz -> bins 2..9 -> bars 4..19
-    const stepX0 = padX + 4 * barSlot;
-    const stepW = 16 * barSlot;
-    ctx.fillStyle = "rgba(6, 182, 212, 0.08)";
-    ctx.fillRect(stepX0, plotTop, stepW, plotHeight);
-
-    // Chassis band 3.5 - 7.5 Hz -> bins 14..30 -> bars 28..61
-    const chassisX0 = padX + 28 * barSlot;
-    const chassisW = 34 * barSlot;
-    ctx.fillStyle = "rgba(245, 158, 11, 0.08)";
-    ctx.fillRect(chassisX0, plotTop, chassisW, plotHeight);
-
-    // Subtle horizontal grid lines
-    ctx.strokeStyle = "#1F2A3D";
-    ctx.lineWidth = 1;
-    for (let g = 0; g <= 3; g++) {
-      const gy = plotTop + (plotHeight * g) / 3;
-      ctx.beginPath();
-      ctx.moveTo(padX, gy);
-      ctx.lineTo(width - padX, gy);
-      ctx.stroke();
-    }
-
-    // Time-domain waveform sparkline across top strip (0..30px)
-    let minA = Infinity;
-    let maxA = -Infinity;
-    for (let i = 0; i < accel64.length; i++) {
-      if (accel64[i] < minA) minA = accel64[i];
-      if (accel64[i] > maxA) maxA = accel64[i];
-    }
-    const spanA = Math.max(0.2, maxA - minA);
-    ctx.strokeStyle = "#38BDF8";
-    ctx.lineWidth = 1.25;
-    ctx.beginPath();
-    for (let i = 0; i < accel64.length; i++) {
-      const sx = padX + (i / Math.max(1, accel64.length - 1)) * plotWidth;
-      const sy = 26 - ((accel64[i] - minA) / spanA) * 18;
-      if (i === 0) ctx.moveTo(sx, sy);
-      else ctx.lineTo(sx, sy);
-    }
-    ctx.stroke();
-
-    // Expand 32 bins to 64 crisp spectrum bars via linear interpolation
-    const spec = features.spectrum32;
-    const bars64 = new Array<number>(barCount);
-    let maxMag = 0.25;
-    for (let b = 0; b < barCount; b++) {
-      const binPos = (b / (barCount - 1)) * 31;
-      const lo = Math.floor(binPos);
-      const hi = Math.min(31, lo + 1);
-      const frac = binPos - lo;
-      const val = spec[lo] * (1 - frac) + spec[hi] * frac;
-      bars64[b] = val;
-      if (val > maxMag) maxMag = val;
-    }
-
-    for (let b = 0; b < barCount; b++) {
-      const freqHz = (b / (barCount - 1)) * 7.75;
-      const norm = Math.min(1, bars64[b] / maxMag);
-      const barH = Math.max(2, norm * (plotHeight - 6));
-      const bx = padX + b * barSlot + 1;
-      const bw = Math.max(1.5, barSlot - 2);
-      const by = plotBottom - barH;
-
-      if (freqHz >= 0.5 && freqHz <= 2.25) {
-        ctx.fillStyle = "#06B6D4";
-      } else if (freqHz >= 3.5 && freqHz <= 7.5) {
-        ctx.fillStyle = "#F59E0B";
-      } else {
-        ctx.fillStyle = "#475569";
+      if (canvas.width !== Math.floor(width * dpr)) {
+        canvas.width = Math.floor(width * dpr);
       }
-      ctx.fillRect(bx, by, bw, barH);
+      if (canvas.height !== Math.floor(height * dpr)) {
+        canvas.height = Math.floor(height * dpr);
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, width, height);
+
+      // Background grid
+      ctx.fillStyle = "#090B10";
+      ctx.fillRect(0, 0, width, height);
+
+      const plotTop = 36;
+      const plotBottom = height - 22;
+      const plotHeight = plotBottom - plotTop;
+      const padX = 12;
+      const plotWidth = width - padX * 2;
+      if (plotWidth <= 0 || plotHeight <= 0) {
+        ctx.restore();
+        return;
+      }
+
+      // Band highlight zones (64 bars representing 32 bins interpolated across 0..8 Hz)
+      const barCount = 64;
+      const barSlot = plotWidth / barCount;
+
+      // Step band 0.5 - 2.25 Hz -> bins 2..9 -> bars 4..19
+      const stepX0 = padX + 4 * barSlot;
+      const stepW = 16 * barSlot;
+      ctx.fillStyle = "rgba(6, 182, 212, 0.08)";
+      ctx.fillRect(stepX0, plotTop, stepW, plotHeight);
+
+      // Chassis band 3.5 - 7.5 Hz -> bins 14..30 -> bars 28..61
+      const chassisX0 = padX + 28 * barSlot;
+      const chassisW = 34 * barSlot;
+      ctx.fillStyle = "rgba(245, 158, 11, 0.08)";
+      ctx.fillRect(chassisX0, plotTop, chassisW, plotHeight);
+
+      // Subtle horizontal grid lines
+      ctx.strokeStyle = "#1F2A3D";
+      ctx.lineWidth = 1;
+      for (let g = 0; g <= 3; g++) {
+        const gy = plotTop + (plotHeight * g) / 3;
+        ctx.beginPath();
+        ctx.moveTo(padX, gy);
+        ctx.lineTo(width - padX, gy);
+        ctx.stroke();
+      }
+
+      // Time-domain waveform sparkline across top strip (0..30px)
+      let minA = Infinity;
+      let maxA = -Infinity;
+      for (let i = 0; i < accel64.length; i++) {
+        if (accel64[i] < minA) minA = accel64[i];
+        if (accel64[i] > maxA) maxA = accel64[i];
+      }
+      const spanA = Math.max(0.2, maxA - minA);
+      ctx.strokeStyle = "#38BDF8";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (let i = 0; i < accel64.length; i++) {
+        const sx = padX + (i / Math.max(1, accel64.length - 1)) * plotWidth;
+        const sy = 26 - ((accel64[i] - minA) / spanA) * 18;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.stroke();
+
+      // Expand 32 bins to 64 crisp spectrum bars via linear interpolation
+      const spec = features.spectrum32;
+      const bars64 = new Array<number>(barCount);
+      let maxMag = 0.25;
+      for (let b = 0; b < barCount; b++) {
+        const binPos = (b / (barCount - 1)) * 31;
+        const lo = Math.floor(binPos);
+        const hi = Math.min(31, lo + 1);
+        const frac = binPos - lo;
+        const val = spec[lo] * (1 - frac) + spec[hi] * frac;
+        bars64[b] = val;
+        if (val > maxMag) maxMag = val;
+      }
+
+      for (let b = 0; b < barCount; b++) {
+        const freqHz = (b / (barCount - 1)) * 7.75;
+        const norm = Math.min(1, bars64[b] / maxMag);
+        const barH = Math.max(2, norm * (plotHeight - 6));
+        const bx = padX + b * barSlot + 1;
+        const bw = Math.max(1.5, barSlot - 2);
+        const by = plotBottom - barH;
+
+        if (freqHz >= 0.5 && freqHz <= 2.25) {
+          ctx.fillStyle = "#06B6D4";
+        } else if (freqHz >= 3.5 && freqHz <= 7.5) {
+          ctx.fillStyle = "#F59E0B";
+        } else {
+          ctx.fillStyle = "#475569";
+        }
+        ctx.fillRect(bx, by, bw, barH);
+      }
+
+      // Labels
+      ctx.fillStyle = "#94A3B8";
+      ctx.font = "10px ui-monospace, SFMono-Regular, monospace";
+      ctx.fillText("ACCEL 16Hz (64 pts)", padX, 11);
+      ctx.fillStyle = "#22D3EE";
+      ctx.fillText("Passo 0.5–2.25 Hz", stepX0 + 4, plotTop + 12);
+      ctx.fillStyle = "#FBBF24";
+      ctx.fillText("Chassi 3.5–7.5 Hz", chassisX0 + 4, plotTop + 12);
+
+      ctx.fillStyle = "#64748B";
+      for (let hz = 0; hz <= 8; hz += 2) {
+        const lx = padX + (hz / 8) * (plotWidth - 18);
+        ctx.fillText(`${hz}Hz`, lx, height - 6);
+      }
+
+      ctx.restore();
+    };
+
+    drawSpectrum();
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => drawSpectrum());
+      observer.observe(canvas);
     }
 
-    // Labels
-    ctx.fillStyle = "#94A3B8";
-    ctx.font = "10px ui-monospace, SFMono-Regular, monospace";
-    ctx.fillText("ACCEL 16Hz (64 pts)", padX, 11);
-    ctx.fillStyle = "#22D3EE";
-    ctx.fillText("Passo 0.5–2.25 Hz", stepX0 + 4, plotTop + 12);
-    ctx.fillStyle = "#FBBF24";
-    ctx.fillText("Chassi 3.5–7.5 Hz", chassisX0 + 4, plotTop + 12);
-
-    ctx.fillStyle = "#64748B";
-    for (let hz = 0; hz <= 8; hz += 2) {
-      const lx = padX + (hz / 8) * (plotWidth - 18);
-      ctx.fillText(`${hz}Hz`, lx, height - 6);
-    }
-
-    ctx.restore();
+    return () => {
+      observer?.disconnect();
+    };
   }, [open, accel64, features]);
 
   if (!open) return null;
 
   const handleSignAndSend = async () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    const epoch = ++submitEpochRef.current;
     setSubmitting(true);
     setSubmitError(null);
+    setIngestResult(null);
     try {
       const freshGeo = applyPlanarLaplace(
         targetHex.centerLat,
         targetHex.centerLon,
         DEFAULT_GEO_EPSILON
       );
+      if (submitEpochRef.current !== epoch) return;
       setLaplaceOffset(freshGeo);
 
       const epochBucket = getCurrentEpochBucket(60);
@@ -413,7 +464,12 @@ export default function FieldSensorModal({
         freshGeo.noisyLat,
         freshGeo.noisyLon,
         classifiedState,
-        epochBucket
+        epochBucket,
+        targetPoi?.id ?? null,
+        null,
+        magVariance,
+        accel64,
+        rssiDbm
       );
       const proof = await generateSchnorrProof(
         secretKeyX,
@@ -421,6 +477,7 @@ export default function FieldSensorModal({
         targetHex.hexId,
         epochBucket
       );
+      if (submitEpochRef.current !== epoch) return;
 
       const packet: TelemetryPacketDto = {
         hexId: targetHex.hexId,
@@ -439,35 +496,48 @@ export default function FieldSensorModal({
       setLastCanonical(canonical);
 
       const res = await postTelemetry(packet);
+      if (submitEpochRef.current !== epoch) return;
       setIngestResult(res);
     } catch (err) {
+      if (submitEpochRef.current !== epoch) return;
       setSubmitError(
         err instanceof Error ? err.message : "Erro ao enviar telemetria."
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleReplaySybil = async () => {
-    if (!lastPacket) return;
+    if (!lastPacket || submittingRef.current) return;
+    submittingRef.current = true;
+    const epoch = ++submitEpochRef.current;
     setSubmitting(true);
     setSubmitError(null);
+    setIngestResult(null);
     try {
       const res = await postTelemetry(lastPacket);
+      if (submitEpochRef.current !== epoch) return;
       setIngestResult(res);
     } catch (err) {
+      if (submitEpochRef.current !== epoch) return;
       setSubmitError(
         err instanceof Error ? err.message : "Erro ao testar replay Sybil."
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleTamperProofTest = async () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    const epoch = ++submitEpochRef.current;
     setSubmitting(true);
     setSubmitError(null);
+    setIngestResult(null);
     try {
       const epochBucket = getCurrentEpochBucket(60);
       const canonical = buildCanonicalPayload(
@@ -475,7 +545,12 @@ export default function FieldSensorModal({
         laplaceOffset.noisyLat,
         laplaceOffset.noisyLon,
         classifiedState,
-        epochBucket
+        epochBucket,
+        targetPoi?.id ?? null,
+        null,
+        magVariance,
+        accel64,
+        rssiDbm
       );
       const proof = await generateSchnorrProof(
         secretKeyX,
@@ -483,12 +558,19 @@ export default function FieldSensorModal({
         targetHex.hexId,
         epochBucket
       );
+      if (submitEpochRef.current !== epoch) return;
+
+      const tamperedLat =
+        laplaceOffset.noisyLat > 89
+          ? Number((laplaceOffset.noisyLat - 0.0042).toFixed(6))
+          : Number((laplaceOffset.noisyLat + 0.0042).toFixed(6));
+
       // Tamper noisyLat after generating Schnorr signature so backend verification rejects it
       const tamperedPacket: TelemetryPacketDto = {
         hexId: targetHex.hexId,
         targetPoiId: targetPoi?.id ?? null,
         targetVehicleId: null,
-        noisyLat: Number((laplaceOffset.noisyLat + 0.0042).toFixed(6)),
+        noisyLat: tamperedLat,
         noisyLon: laplaceOffset.noisyLon,
         accelMagnitude64: accel64,
         magVariance,
@@ -498,12 +580,15 @@ export default function FieldSensorModal({
       };
       setLastCanonical(`${canonical} [ADULTERADO]`);
       const res = await postTelemetry(tamperedPacket);
+      if (submitEpochRef.current !== epoch) return;
       setIngestResult(res);
     } catch (err) {
+      if (submitEpochRef.current !== epoch) return;
       setSubmitError(
         err instanceof Error ? err.message : "Erro ao testar adulteração."
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -724,8 +809,12 @@ export default function FieldSensorModal({
                 <button
                   type="button"
                   onClick={() => {
+                    submitEpochRef.current += 1;
                     setSecretKeyX(randomScalar());
                     setIngestResult(null);
+                    setSubmitError(null);
+                    setLastPacket(null);
+                    setLastCanonical(null);
                   }}
                   className="flex items-center gap-1 font-mono text-[10px] text-cyan-400 hover:text-cyan-300"
                 >
@@ -784,14 +873,14 @@ export default function FieldSensorModal({
           {(ingestResult || submitError) && (
             <div
               className={`rounded-lg border p-3 font-mono text-xs ${
-                ingestResult?.accepted
+                !submitError && ingestResult?.accepted
                   ? "border-emerald-500/45 bg-emerald-950/25 text-emerald-200"
                   : "border-red-500/45 bg-red-950/25 text-red-200"
               }`}
             >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 font-semibold">
-                  {ingestResult?.accepted ? (
+                  {!submitError && ingestResult?.accepted ? (
                     <>
                       <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                       <span>PROVA SCHNORR P-256 ACEITA PELO SERVIDOR</span>

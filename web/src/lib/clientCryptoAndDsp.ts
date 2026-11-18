@@ -19,6 +19,7 @@ export const P256_N =
   0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 
 export const DEFAULT_GEO_EPSILON = 0.025;
+export const MIN_GEO_EPSILON = 1e-9;
 const SAMPLE_RATE_HZ = 16.0;
 const FFT_SIZE = 64;
 const EARTH_RADIUS_METERS = 6371000.0;
@@ -114,8 +115,21 @@ export function pointMultiply(point: AffinePoint, k: bigint): AffinePoint {
 }
 
 export function toHex64(value: bigint): string {
-  const normalized = value < 0n ? mod(value, P256_P) : value;
-  return normalized.toString(16).toLowerCase().padStart(64, "0");
+  if (value < 0n || value >= 1n << 256n) {
+    throw new RangeError("Value must be non-negative and fit within 256 bits.");
+  }
+  return value.toString(16).toLowerCase().padStart(64, "0");
+}
+
+export function isCanonicalHex64(hex: string | null | undefined): hex is string {
+  return typeof hex === "string" && /^[0-9a-f]{64}$/.test(hex);
+}
+
+export function fromCanonicalHex64(hex: string | null | undefined): bigint {
+  if (!isCanonicalHex64(hex)) {
+    throw new Error("Invalid canonical 64-char lowercase hex string");
+  }
+  return BigInt("0x" + hex);
 }
 
 export function fromHex(hex: string): bigint {
@@ -126,10 +140,18 @@ export function fromHex(hex: string): bigint {
   return BigInt("0x" + clean);
 }
 
+function cryptoUniform(): number {
+  const buf = new Uint32Array(2);
+  globalThis.crypto.getRandomValues(buf);
+  const hi = buf[0] >>> 5; // 27 bits
+  const lo = buf[1] >>> 6; // 26 bits
+  return (hi * 67108864 + lo) / 9007199254740992;
+}
+
 export function randomScalar(): bigint {
   const bytes = new Uint8Array(32);
   while (true) {
-    crypto.getRandomValues(bytes);
+    globalThis.crypto.getRandomValues(bytes);
     let hex = "";
     for (let i = 0; i < bytes.length; i++) {
       hex += bytes[i].toString(16).padStart(2, "0");
@@ -142,8 +164,10 @@ export function randomScalar(): bigint {
 }
 
 export function derivePublicKeyDto(secretKeyX: bigint): EcPointDto {
-  const x = mod(secretKeyX, P256_N);
-  const pt = pointMultiply(getGenerator(), x === 0n ? 1n : x);
+  if (secretKeyX <= 0n || secretKeyX >= P256_N) {
+    throw new RangeError("Secret key x must be strictly within [1, N - 1].");
+  }
+  const pt = pointMultiply(getGenerator(), secretKeyX);
   return {
     xHex: toHex64(pt.x),
     yHex: toHex64(pt.y),
@@ -232,6 +256,17 @@ function sha256FallbackBytes(data: Uint8Array): string {
     .join("");
 }
 
+export const NULLIFIER_GENERATOR_DOMAIN_TAG = "TESSERA-NULLIFIER-GEN-V1";
+export const NULLIFIER_HASH_DOMAIN_TAG = "TESSERA-NULLIFIER-V1";
+export const DLEQ_CHALLENGE_DOMAIN_TAG = "TESSERA-DLEQ-P256-V1";
+export const PAYLOAD_PREFIX = "TESSERA-V2";
+const P256_SQRT_EXP = (P256_P + 1n) >> 2n;
+const HEX_ID_REGEX = /^HEX--?\d+--?\d+$/;
+
+function sha256SyncHex(text: string): string {
+  return sha256FallbackBytes(new TextEncoder().encode(text));
+}
+
 export async function sha256Hex(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
   if (typeof globalThis.crypto !== "undefined" && globalThis.crypto.subtle) {
@@ -246,8 +281,102 @@ export async function sha256Hex(text: string): Promise<string> {
   return sha256FallbackBytes(bytes);
 }
 
+export async function hashToP256(
+  domainTag: string,
+  epochBucket: number,
+  hexId: string
+): Promise<AffinePoint> {
+  if (!domainTag || !hexId) {
+    throw new Error("domainTag and hexId are required for hashToP256.");
+  }
+  if (!Number.isSafeInteger(epochBucket)) {
+    throw new RangeError("epochBucket must be a safe integer.");
+  }
+
+  for (let counter = 0; counter < 4096; counter++) {
+    const hashHex = await sha256Hex(
+      `${domainTag}|${epochBucket}|${hexId}|${counter}`
+    );
+    const x = BigInt("0x" + hashHex);
+    if (x >= P256_P) continue;
+
+    const rhs = mod(x * x * x + P256_A * x + P256_B, P256_P);
+    let y = modPow(rhs, P256_SQRT_EXP, P256_P);
+    if (mod(y * y, P256_P) !== rhs) continue;
+
+    if ((y & 1n) !== 0n) {
+      y = P256_P - y;
+    }
+
+    if (isOnCurve(x, y)) {
+      return { x, y, isInfinity: false };
+    }
+  }
+
+  throw new Error("Failed to hash input onto NIST P-256 curve.");
+}
+
 export function getCurrentEpochBucket(bucketSeconds = 60): number {
   return Math.floor(Date.now() / (bucketSeconds * 1000));
+}
+
+const F64_BUF = new ArrayBuffer(8);
+const F64_VIEW = new DataView(F64_BUF);
+
+function formatFixed(
+  value: number,
+  decimals: number,
+  scale: number,
+  scaleInt: bigint
+): string {
+  if (!Number.isFinite(value)) {
+    return decimals === 4 ? "0.0000" : "0.000000";
+  }
+
+  const abs = Math.abs(value);
+  if (abs > 1e11) {
+    F64_VIEW.setFloat64(0, value, false);
+    const bits = F64_VIEW.getBigUint64(0, false);
+    return "f64:" + bits.toString(16).padStart(16, "0");
+  }
+
+  const q = BigInt(Math.floor(abs * scale + 0.5));
+  if (q === 0n) {
+    return decimals === 4 ? "0.0000" : "0.000000";
+  }
+
+  const sign = value < 0 ? "-" : "";
+  const intPart = q / scaleInt;
+  const fracPart = q % scaleInt;
+  return `${sign}${intPart.toString()}.${fracPart.toString().padStart(decimals, "0")}`;
+}
+
+export function formatFixed6(value: number): string {
+  return formatFixed(value, 6, 1_000_000.0, 1_000_000n);
+}
+
+export function formatFixed4(value: number): string {
+  return formatFixed(value, 4, 10_000.0, 10_000n);
+}
+
+function computeSampleDigest4(samples?: number[] | null): string {
+  if (!samples || samples.length === 0) {
+    return sha256FallbackBytes(new Uint8Array(0));
+  }
+  const formatted = new Array<string>(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    formatted[i] = formatFixed4(samples[i]);
+  }
+  return sha256SyncHex(formatted.join(","));
+}
+
+function sanitizeOptionalId(id: string | null | undefined): string {
+  if (!id) return "";
+  const trimmed = id.trim();
+  if (trimmed.includes("|") || trimmed.length > 128) {
+    throw new Error("Identifier contains invalid delimiter or exceeds length.");
+  }
+  return trimmed;
 }
 
 export function buildCanonicalPayload(
@@ -255,9 +384,57 @@ export function buildCanonicalPayload(
   noisyLat: number,
   noisyLon: number,
   state: KinematicState,
-  epochBucket: number
+  epochBucket: number,
+  targetPoiId: string | null = null,
+  targetVehicleId: string | null = null,
+  magVariance = 0,
+  accelMagnitude64: number[] | null = null,
+  rssiSamplesDbm: number[] | null = null
 ): string {
-  return `${hexId}|${noisyLat.toFixed(6)}|${noisyLon.toFixed(6)}|${state}|${epochBucket}`;
+  if (!HEX_ID_REGEX.test(hexId)) {
+    throw new Error("Invalid HexId format; expected HEX-<q>-<r>.");
+  }
+  if (!Number.isFinite(noisyLat) || noisyLat < -90 || noisyLat > 90) {
+    throw new RangeError("noisyLat must be finite within [-90, 90].");
+  }
+  if (!Number.isFinite(noisyLon) || noisyLon < -180 || noisyLon > 180) {
+    throw new RangeError("noisyLon must be finite within [-180, 180].");
+  }
+  if (!Number.isInteger(state) || state < 0 || state > 3) {
+    throw new RangeError("Undefined KinematicState.");
+  }
+  if (!Number.isSafeInteger(epochBucket)) {
+    throw new RangeError("epochBucket must be a safe integer.");
+  }
+
+  const poi = sanitizeOptionalId(targetPoiId);
+  const veh = sanitizeOptionalId(targetVehicleId);
+  const cleanMagVar =
+    Number.isFinite(magVariance) && magVariance >= 0 ? magVariance : 0;
+  const accelDigest = computeSampleDigest4(accelMagnitude64);
+  const rssiDigest = computeSampleDigest4(rssiSamplesDbm);
+
+  return `${PAYLOAD_PREFIX}|${hexId}|${formatFixed6(noisyLat)}|${formatFixed6(noisyLon)}|${state}|${epochBucket}|${poi}|${veh}|${formatFixed6(cleanMagVar)}|${accelDigest}|${rssiDigest}`;
+}
+
+function parseCanonicalPayloadMeta(
+  payloadCanonical: string
+): { hexId: string; epochBucket: number } | null {
+  const parts = payloadCanonical.split("|");
+  if (parts.length !== 11 || parts[0] !== PAYLOAD_PREFIX) {
+    return null;
+  }
+  if (!HEX_ID_REGEX.test(parts[1])) {
+    return null;
+  }
+  if (!/^-?\d+$/.test(parts[5])) {
+    return null;
+  }
+  const epochBucket = Number(parts[5]);
+  if (!Number.isSafeInteger(epochBucket)) {
+    return null;
+  }
+  return { hexId: parts[1], epochBucket };
 }
 
 export async function generateSchnorrProof(
@@ -266,40 +443,78 @@ export async function generateSchnorrProof(
   hexId: string,
   epochBucket: number
 ): Promise<SchnorrProofDto> {
-  let x = mod(secretKeyX, P256_N);
-  if (x === 0n) {
-    x = 1n;
+  if (!HEX_ID_REGEX.test(hexId)) {
+    throw new Error("Invalid HexId format.");
   }
+  if (!Number.isSafeInteger(epochBucket)) {
+    throw new RangeError("epochBucket must be a safe integer.");
+  }
+  if (secretKeyX <= 0n || secretKeyX >= P256_N) {
+    throw new RangeError("Secret key x must be strictly within [1, N - 1].");
+  }
+
   const G = getGenerator();
-  const P = pointMultiply(G, x);
-  const xHex64 = toHex64(x);
+  const H = await hashToP256(NULLIFIER_GENERATOR_DOMAIN_TAG, epochBucket, hexId);
+  const P = pointMultiply(G, secretKeyX);
+  const U = pointMultiply(H, secretKeyX);
+  if (P.isInfinity || U.isInfinity) {
+    throw new Error("Derived public or nullifier point is infinity.");
+  }
+
   const pxHex64 = toHex64(P.x);
   const pyHex64 = toHex64(P.y);
+  const uxHex64 = toHex64(U.x);
+  const uyHex64 = toHex64(U.y);
 
-  const nullifier = await sha256Hex(`${xHex64}|${epochBucket}|${hexId}`);
+  const nullifier = await sha256Hex(
+    `${NULLIFIER_HASH_DOMAIN_TAG}|${uxHex64}|${uyHex64}`
+  );
 
   while (true) {
     const k = randomScalar();
-    const R = pointMultiply(G, k);
-    if (R.isInfinity) continue;
+    const R1 = pointMultiply(G, k);
+    const R2 = pointMultiply(H, k);
+    if (R1.isInfinity || R2.isInfinity) continue;
 
-    const rxHex64 = toHex64(R.x);
-    const ryHex64 = toHex64(R.y);
-    const challengeInput = `${rxHex64}|${ryHex64}|${pxHex64}|${pyHex64}|${nullifier}|${payloadCanonical}`;
+    const r1xHex64 = toHex64(R1.x);
+    const r1yHex64 = toHex64(R1.y);
+    const r2xHex64 = toHex64(R2.x);
+    const r2yHex64 = toHex64(R2.y);
+
+    const challengeInput = [
+      DLEQ_CHALLENGE_DOMAIN_TAG,
+      toHex64(G.x),
+      toHex64(G.y),
+      toHex64(H.x),
+      toHex64(H.y),
+      pxHex64,
+      pyHex64,
+      uxHex64,
+      uyHex64,
+      r1xHex64,
+      r1yHex64,
+      r2xHex64,
+      r2yHex64,
+      nullifier,
+      payloadCanonical,
+    ].join("|");
+
     const challengeHashHex = await sha256Hex(challengeInput);
     const c = mod(BigInt("0x" + challengeHashHex), P256_N);
     if (c === 0n) continue;
 
-    const z = mod(k + c * x, P256_N);
+    const z = mod(k + c * secretKeyX, P256_N);
     if (z === 0n) continue;
 
     return {
       publicKey: { xHex: pxHex64, yHex: pyHex64 },
-      commitmentR: { xHex: rxHex64, yHex: ryHex64 },
+      commitmentR: { xHex: r1xHex64, yHex: r1yHex64 },
       challengeHex: toHex64(c),
       responseZHex: toHex64(z),
       nullifierHash: nullifier,
       epochBucket,
+      nullifierPoint: { xHex: uxHex64, yHex: uyHex64 },
+      commitmentR2: { xHex: r2xHex64, yHex: r2yHex64 },
     };
   }
 }
@@ -309,29 +524,102 @@ export async function verifySchnorrProofLocal(
   payloadCanonical: string
 ): Promise<boolean> {
   try {
-    if (!proof.nullifierHash || proof.nullifierHash.length !== 64) {
+    if (
+      !proof ||
+      !proof.publicKey ||
+      !proof.commitmentR ||
+      !proof.nullifierPoint ||
+      !proof.commitmentR2 ||
+      !isCanonicalHex64(proof.nullifierHash)
+    ) {
       return false;
     }
-    const px = fromHex(proof.publicKey.xHex);
-    const py = fromHex(proof.publicKey.yHex);
-    const rx = fromHex(proof.commitmentR.xHex);
-    const ry = fromHex(proof.commitmentR.yHex);
-    const c = fromHex(proof.challengeHex);
-    const z = fromHex(proof.responseZHex);
 
-    if (!isOnCurve(px, py) || !isOnCurve(rx, ry)) return false;
+    const meta = parseCanonicalPayloadMeta(payloadCanonical);
+    if (!meta || meta.epochBucket !== proof.epochBucket) {
+      return false;
+    }
+
+    const px = fromCanonicalHex64(proof.publicKey.xHex);
+    const py = fromCanonicalHex64(proof.publicKey.yHex);
+    const r1x = fromCanonicalHex64(proof.commitmentR.xHex);
+    const r1y = fromCanonicalHex64(proof.commitmentR.yHex);
+    const ux = fromCanonicalHex64(proof.nullifierPoint.xHex);
+    const uy = fromCanonicalHex64(proof.nullifierPoint.yHex);
+    const r2x = fromCanonicalHex64(proof.commitmentR2.xHex);
+    const r2y = fromCanonicalHex64(proof.commitmentR2.yHex);
+    const c = fromCanonicalHex64(proof.challengeHex);
+    const z = fromCanonicalHex64(proof.responseZHex);
+
+    if (
+      !isOnCurve(px, py) ||
+      !isOnCurve(r1x, r1y) ||
+      !isOnCurve(ux, uy) ||
+      !isOnCurve(r2x, r2y)
+    ) {
+      return false;
+    }
     if (c <= 0n || c >= P256_N || z <= 0n || z >= P256_N) return false;
 
-    const expectedHex = await sha256Hex(
-      `${toHex64(rx)}|${toHex64(ry)}|${toHex64(px)}|${toHex64(py)}|${proof.nullifierHash}|${payloadCanonical}`
+    const expectedNullifier = await sha256Hex(
+      `${NULLIFIER_HASH_DOMAIN_TAG}|${toHex64(ux)}|${toHex64(uy)}`
     );
+    if (proof.nullifierHash !== expectedNullifier) return false;
+
+    const G = getGenerator();
+    const H = await hashToP256(
+      NULLIFIER_GENERATOR_DOMAIN_TAG,
+      proof.epochBucket,
+      meta.hexId
+    );
+
+    const challengeInput = [
+      DLEQ_CHALLENGE_DOMAIN_TAG,
+      toHex64(G.x),
+      toHex64(G.y),
+      toHex64(H.x),
+      toHex64(H.y),
+      toHex64(px),
+      toHex64(py),
+      toHex64(ux),
+      toHex64(uy),
+      toHex64(r1x),
+      toHex64(r1y),
+      toHex64(r2x),
+      toHex64(r2y),
+      proof.nullifierHash,
+      payloadCanonical,
+    ].join("|");
+
+    const expectedHex = await sha256Hex(challengeInput);
     const expectedC = mod(BigInt("0x" + expectedHex), P256_N);
     if (c !== expectedC) return false;
 
-    const lhs = pointMultiply(getGenerator(), z);
-    const cP = pointMultiply({ x: px, y: py, isInfinity: false }, c);
-    const rhs = pointAdd({ x: rx, y: ry, isInfinity: false }, cP);
-    return !lhs.isInfinity && !rhs.isInfinity && lhs.x === rhs.x && lhs.y === rhs.y;
+    const lhs1 = pointMultiply(G, z);
+    const rhs1 = pointAdd(
+      { x: r1x, y: r1y, isInfinity: false },
+      pointMultiply({ x: px, y: py, isInfinity: false }, c)
+    );
+    if (
+      lhs1.isInfinity ||
+      rhs1.isInfinity ||
+      lhs1.x !== rhs1.x ||
+      lhs1.y !== rhs1.y
+    ) {
+      return false;
+    }
+
+    const lhs2 = pointMultiply(H, z);
+    const rhs2 = pointAdd(
+      { x: r2x, y: r2y, isInfinity: false },
+      pointMultiply({ x: ux, y: uy, isInfinity: false }, c)
+    );
+    return (
+      !lhs2.isInfinity &&
+      !rhs2.isInfinity &&
+      lhs2.x === rhs2.x &&
+      lhs2.y === rhs2.y
+    );
   } catch {
     return false;
   }
@@ -386,11 +674,26 @@ export function applyPlanarLaplace(
   lon: number,
   epsilon = DEFAULT_GEO_EPSILON
 ): PlanarLaplaceResult {
-  const theta = Math.random() * 2.0 * Math.PI;
-  const u = 1e-12 + Math.random() * (1.0 - 2e-12);
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+    throw new RangeError("Latitude must be finite within [-90, 90].");
+  }
+  if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+    throw new RangeError("Longitude must be finite within [-180, 180].");
+  }
+  if (!Number.isFinite(epsilon) || epsilon < MIN_GEO_EPSILON) {
+    throw new RangeError(
+      `Privacy budget epsilon must be finite and >= ${MIN_GEO_EPSILON}.`
+    );
+  }
+
+  const theta = cryptoUniform() * 2.0 * Math.PI;
+  const u = 1e-12 + cryptoUniform() * (1.0 - 2e-12);
   const x = (u - 1.0) / Math.E;
   const w = solveLambertWMinus1(x);
   const radiusMeters = Math.max(0.0, -(w + 1.0) / epsilon);
+  if (!Number.isFinite(radiusMeters)) {
+    throw new RangeError("Privacy budget epsilon caused non-finite radius.");
+  }
 
   const dLat =
     ((radiusMeters * Math.cos(theta)) / EARTH_RADIUS_METERS) *
@@ -401,26 +704,44 @@ export function applyPlanarLaplace(
     ((radiusMeters * Math.sin(theta)) / (EARTH_RADIUS_METERS * safeCosLat)) *
     (180.0 / Math.PI);
 
+  const clampedLat = Math.min(90, Math.max(-90, lat + dLat));
+  const wrappedLon = ((((lon + dLon + 180) % 360) + 360) % 360) - 180;
+  if (!Number.isFinite(clampedLat) || !Number.isFinite(wrappedLon)) {
+    throw new RangeError("Perturbed coordinates must be finite.");
+  }
+
+  const roundedLat = Number(clampedLat.toFixed(6));
+  const roundedLon = Number(wrappedLon.toFixed(6));
+
   return {
-    noisyLat: Number((lat + dLat).toFixed(6)),
-    noisyLon: Number((lon + dLon).toFixed(6)),
+    noisyLat: roundedLat === 0 ? 0 : roundedLat,
+    noisyLon: roundedLon === 0 ? 0 : roundedLon,
     radiusMeters,
   };
 }
 
 export function computeVariance(samples: number[]): number {
   if (!samples || samples.length === 0) return 0;
-  let sum = 0;
+  const clean: number[] = [];
   for (let i = 0; i < samples.length; i++) {
-    sum += samples[i];
+    const v = samples[i];
+    if (Number.isFinite(v)) {
+      clean.push(Math.min(1e4, Math.max(-1e4, v)));
+    }
   }
-  const mean = sum / samples.length;
+  if (clean.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < clean.length; i++) {
+    sum += clean[i];
+  }
+  const mean = sum / clean.length;
   let sq = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const d = samples[i] - mean;
+  for (let i = 0; i < clean.length; i++) {
+    const d = clean[i] - mean;
     sq += d * d;
   }
-  return sq / samples.length;
+  const variance = sq / clean.length;
+  return Number.isFinite(variance) && variance >= 0 ? variance : 0;
 }
 
 /**
@@ -433,8 +754,15 @@ export function extractGaitFeatures(
 ): GaitFeatures {
   const m = new Float64Array(FFT_SIZE);
   const len = Math.min(FFT_SIZE, accel64?.length ?? 0);
+  let lastValid = 0;
   for (let i = 0; i < len; i++) {
-    m[i] = Number.isFinite(accel64[i]) ? accel64[i] : 0;
+    const v = accel64[i];
+    const safe = Number.isFinite(v) ? Math.min(1e4, Math.max(-1e4, v)) : lastValid;
+    m[i] = safe;
+    lastValid = safe;
+  }
+  for (let i = len; i < FFT_SIZE; i++) {
+    m[i] = lastValid;
   }
 
   // Gravity high-pass filter y[n] = 0.90 * (y[n-1] + m[n] - m[n-1])
@@ -458,7 +786,7 @@ export function extractGaitFeatures(
       }
     }
     const rms = Math.sqrt(sqSum / 8.0);
-    if (rms > 0.12 && peak < 1.8) {
+    if (rms > 0.09 && peak < 1.8) {
       microStepWindows++;
     }
   }
@@ -578,29 +906,35 @@ export function extractGaitFeatures(
 
 const HMM_EMISSION_MEANS: readonly number[][] = [
   [0.02, 0.02, 0.02, 0.55, 0.03], // Idle
-  [0.18, 0.08, 0.45, 0.65, 0.22], // Queueing
-  [1.15, 0.12, 0.55, 0.4, 1.05], // Walking
-  [0.15, 1.05, 0.25, 0.55, 1.15], // InTransit
+  [0.14, 0.07, 0.48, 0.7, 0.18], // Queueing
+  [0.95, 0.1, 0.6, 0.38, 0.9], // Walking
+  [0.12, 0.95, 0.25, 0.52, 0.95], // InTransit
 ];
 
 const HMM_EMISSION_SIGMAS: readonly number[][] = [
-  [0.1, 0.1, 0.1, 0.6, 0.1], // Idle
-  [0.16, 0.12, 0.22, 0.3, 0.2], // Queueing
-  [0.5, 0.2, 0.5, 0.25, 0.55], // Walking
-  [0.22, 0.45, 0.35, 0.3, 0.6], // InTransit
+  [0.12, 0.12, 0.12, 0.65, 0.12], // Idle
+  [0.15, 0.14, 0.22, 0.28, 0.2], // Queueing
+  [0.45, 0.18, 0.5, 0.24, 0.55], // Walking
+  [0.2, 0.45, 0.35, 0.28, 0.55], // InTransit
 ];
 
 export function classifyKinematicState(
   features: GaitFeatures,
   magVariance: number
 ): KinematicState {
-  const safeStep = Math.sqrt(
-    Math.max(0, Number.isFinite(features.stepBandEnergy) ? features.stepBandEnergy : 0)
+  const safeStep = Math.min(
+    1e6,
+    Math.sqrt(
+      Math.max(0, Number.isFinite(features.stepBandEnergy) ? features.stepBandEnergy : 0)
+    )
   );
-  const safeChassis = Math.sqrt(
-    Math.max(
-      0,
-      Number.isFinite(features.chassisBandEnergy) ? features.chassisBandEnergy : 0
+  const safeChassis = Math.min(
+    1e6,
+    Math.sqrt(
+      Math.max(
+        0,
+        Number.isFinite(features.chassisBandEnergy) ? features.chassisBandEnergy : 0
+      )
     )
   );
   const safeDuty = Math.min(
@@ -617,8 +951,11 @@ export function classifyKinematicState(
       Number.isFinite(features.spectralEntropy) ? features.spectralEntropy : 0.5
     )
   );
-  const safeVar = Math.sqrt(
-    Math.max(0, Number.isFinite(magVariance) ? magVariance : 0)
+  const safeVar = Math.min(
+    1e6,
+    Math.sqrt(
+      Math.max(0, Number.isFinite(magVariance) ? magVariance : 0)
+    )
   );
 
   const obs = [safeStep, safeChassis, safeDuty, safeEntropy, safeVar];
@@ -633,7 +970,7 @@ export function classifyKinematicState(
       const z = (obs[d] - means[d]) / sigmas[d];
       logProb -= 0.5 * z * z + Math.log(sigmas[d]);
     }
-    if (logProb > bestLogProb) {
+    if (Number.isFinite(logProb) && logProb > bestLogProb) {
       bestLogProb = logProb;
       bestState = state as KinematicState;
     }
@@ -643,8 +980,8 @@ export function classifyKinematicState(
 }
 
 function gaussianNoise(): number {
-  const u1 = Math.max(1e-7, Math.random());
-  const u2 = Math.random();
+  const u1 = Math.max(1e-7, cryptoUniform());
+  const u2 = cryptoUniform();
   return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
 }
 
@@ -654,10 +991,13 @@ export function generateSyntheticWaveform(
   phaseOffset = 0
 ): { accel64: number[]; rssiDbm: number[]; magVariance: number } {
   const accel64 = new Array<number>(FFT_SIZE);
+  const safeNoiseLevel =
+    Number.isFinite(noiseLevel) && noiseLevel >= 0 ? Math.min(noiseLevel, 10) : 0;
+  const safePhaseOffset = Number.isFinite(phaseOffset) ? phaseOffset : 0;
 
   for (let n = 0; n < FFT_SIZE; n++) {
     const t = n / SAMPLE_RATE_HZ;
-    const noise = gaussianNoise() * (0.03 + noiseLevel * 0.45);
+    const noise = gaussianNoise() * (0.03 + safeNoiseLevel * 0.45);
     let val = 9.81;
 
     switch (preset) {
@@ -671,7 +1011,7 @@ export function generateSyntheticWaveform(
           subWindow === 1 || subWindow === 2 || subWindow === 5 || subWindow === 6;
         if (isShuffling) {
           val +=
-            0.52 * Math.sin(2.0 * Math.PI * 1.05 * t + phaseOffset) +
+            0.52 * Math.sin(2.0 * Math.PI * 1.05 * t + safePhaseOffset) +
             0.18 * Math.cos(2.0 * Math.PI * 2.1 * t);
         }
         val += noise * 0.7;
@@ -679,15 +1019,15 @@ export function generateSyntheticWaveform(
       }
       case KinematicState.Walking: {
         val +=
-          1.85 * Math.sin(2.0 * Math.PI * 1.5 * t + phaseOffset) +
-          0.45 * Math.sin(2.0 * Math.PI * 3.0 * t + phaseOffset * 0.5) +
+          1.85 * Math.sin(2.0 * Math.PI * 1.5 * t + safePhaseOffset) +
+          0.45 * Math.sin(2.0 * Math.PI * 3.0 * t + safePhaseOffset * 0.5) +
           noise;
         break;
       }
       case KinematicState.InTransit: {
         val +=
-          1.45 * Math.sin(2.0 * Math.PI * 5.25 * t + phaseOffset) +
-          0.65 * Math.sin(2.0 * Math.PI * 4.0 * t + phaseOffset * 0.7) +
+          1.45 * Math.sin(2.0 * Math.PI * 5.25 * t + safePhaseOffset) +
+          0.65 * Math.sin(2.0 * Math.PI * 4.0 * t + safePhaseOffset * 0.7) +
           0.35 * Math.sin(2.0 * Math.PI * 6.5 * t) +
           noise;
         break;
@@ -731,6 +1071,8 @@ export function kinematicStateLabel(state: KinematicState): string {
       return "Caminhada (Walking)";
     case KinematicState.InTransit:
       return "Biarticulado (InTransit)";
+    default:
+      return "Desconhecido";
   }
 }
 

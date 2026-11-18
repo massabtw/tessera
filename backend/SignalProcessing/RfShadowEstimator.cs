@@ -19,7 +19,7 @@ public static class RfShadowEstimator
             double v = rssiSamplesDbm[i];
             if (double.IsFinite(v))
             {
-                sum += v;
+                sum += Math.Clamp(v, -130.0, 20.0);
                 count++;
             }
         }
@@ -46,7 +46,8 @@ public static class RfShadowEstimator
                 continue;
             }
 
-            double diff = v - mean;
+            double clamped = Math.Clamp(v, -130.0, 20.0);
+            double diff = clamped - mean;
             double d2 = diff * diff;
             sumSq += d2;
             sumQuad += d2 * d2;
@@ -54,11 +55,18 @@ public static class RfShadowEstimator
 
         double sigma2 = sumSq / count;
         double excessKurtosis = 0.0;
-        if (sigma2 > 1e-6 && count >= 4)
+        if (sigma2 > 1e-6 && count >= 4 && double.IsFinite(sigma2))
         {
             double m4 = sumQuad / count;
-            double rawKurtosis = m4 / (sigma2 * sigma2);
-            excessKurtosis = Math.Max(0.0, rawKurtosis - 3.0);
+            double denom = sigma2 * sigma2;
+            if (double.IsFinite(m4) && double.IsFinite(denom) && denom > 0.0)
+            {
+                double rawKurtosis = m4 / denom;
+                if (double.IsFinite(rawKurtosis))
+                {
+                    excessKurtosis = Math.Max(0.0, rawKurtosis - 3.0);
+                }
+            }
         }
 
         double logit = Math.Clamp(-2.1 + 0.065 * sigma2 + 0.32 * excessKurtosis, -20.0, 20.0);

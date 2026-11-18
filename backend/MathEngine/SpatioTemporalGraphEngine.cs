@@ -255,7 +255,8 @@ public sealed class SpatioTemporalGraphEngine
 
                     double excessArrival = Math.Max(0.0, cleanArrival - hexNow);
                     double arrivalPush = excessArrival * (0.9 + 0.5 * h);
-                    double baselineFromGraph = cleanWait < 0.05 ? hexForecast[h] * (1.2 + 0.4 * h) : 0.0;
+                    double zeroWaitWeight = Math.Clamp(1.0 - cleanWait / 0.25, 0.0, 1.0);
+                    double baselineFromGraph = zeroWaitWeight * hexForecast[h] * (1.2 + 0.4 * h);
 
                     double predicted = cleanWait * ratio + arrivalPush + baselineFromGraph;
                     result[h] = Math.Round(Math.Clamp(predicted, 0.0, 120.0), 2);
@@ -278,7 +279,8 @@ public sealed class SpatioTemporalGraphEngine
     {
         double[] w = _weights[horizon];
         double[,] p = _covariances[horizon];
-        double invLambda = 1.0 / ForgettingFactor;
+        double perNodeLambda = Math.Pow(ForgettingFactor, 1.0 / Math.Max(1, _nodeCount));
+        double invLambda = 1.0 / perNodeLambda;
 
         var phiVec = new double[FeatureCount];
         var pPhi = new double[FeatureCount];
@@ -316,7 +318,7 @@ public sealed class SpatioTemporalGraphEngine
                 quad += phiVec[r] * sum;
             }
 
-            double denom = ForgettingFactor + quad;
+            double denom = perNodeLambda + quad;
             if (denom <= 1e-12)
             {
                 continue;

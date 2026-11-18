@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Tessera.Api.Crypto;
 using Tessera.Api.Domain;
 using Tessera.Api.MathEngine;
@@ -22,6 +23,11 @@ public record TelemetryProcessResult(
 public sealed class UrbanMeshActorSystem
 {
     public const double EpsilonBudget = 0.025;
+    public const long EpochBucketSeconds = 60;
+    private const long MaxPastEpochBuckets = 5;
+    private const long MaxFutureEpochBuckets = 1;
+    private const int MaxEpochRetentionBuckets = 64;
+    private const int DefaultMaxSensorActors = 8192;
     private const double EarthRadiusMeters = 6371000.0;
     private const double DegToRad = Math.PI / 180.0;
 
@@ -32,15 +38,28 @@ public sealed class UrbanMeshActorSystem
     private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _epochNullifiers = new();
 
     private readonly SpatioTemporalGraphEngine _graphEngine;
+    private readonly Func<long> _utcEpochProvider;
+    private readonly int _maxSensorActors;
+    private readonly ReaderWriterLockSlim _stateLock = new(LockRecursionPolicy.NoRecursion);
+    private readonly object _epochReplayLock = new();
     private readonly object _auditLock = new();
+    private int _pruningSensors;
 
     private long _verifiedProofsCount;
     private long _rejectedSybilCount;
     private long _verificationSamples;
     private double _avgVerificationMs;
 
+    [ActivatorUtilitiesConstructor]
     public UrbanMeshActorSystem()
+        : this(null, DefaultMaxSensorActors)
     {
+    }
+
+    public UrbanMeshActorSystem(Func<long>? utcEpochProvider, int maxSensorActors = DefaultMaxSensorActors)
+    {
+        _utcEpochProvider = utcEpochProvider ?? (static () => DateTimeOffset.UtcNow.ToUnixTimeSeconds() / EpochBucketSeconds);
+        _maxSensorActors = Math.Max(8, maxSensorActors);
         List<HexCellStateDto> grid = GeoHexGrid.GenerateCityGrid();
         foreach (HexCellStateDto cell in grid)
         {
@@ -52,8 +71,11 @@ public sealed class UrbanMeshActorSystem
 
     public void SeedInfrastructure(IEnumerable<PoiStateDto> pois, IEnumerable<TransitVehicleStateDto> vehicles)
     {
-        _poiActors.Clear();
-        _vehicleActors.Clear();
+        _stateLock.EnterWriteLock();
+        try
+        {
+            _poiActors.Clear();
+            _vehicleActors.Clear();
 
         if (pois != null)
         {
@@ -156,27 +178,83 @@ public sealed class UrbanMeshActorSystem
                 };
             }
         }
+        }
+        finally
+        {
+            _stateLock.ExitWriteLock();
+        }
     }
 
-    public TelemetryProcessResult ProcessTelemetry(TelemetryPacketDto packet)
+    public bool PoiExists(string? poiId)
+    {
+        if (string.IsNullOrWhiteSpace(poiId))
+        {
+            return false;
+        }
+
+        _stateLock.EnterReadLock();
+        try
+        {
+            return _poiActors.ContainsKey(poiId.Trim());
+        }
+        finally
+        {
+            _stateLock.ExitReadLock();
+        }
+    }
+
+    public TelemetryProcessResult ProcessTelemetry(
+        TelemetryPacketDto packet,
+        Func<string, long, string, bool>? persistentNullifierRecorder = null)
     {
         if (packet == null
             || string.IsNullOrWhiteSpace(packet.HexId)
+            || !_hexActors.ContainsKey(packet.HexId)
             || packet.Proof == null
             || packet.Proof.PublicKey == null
             || packet.Proof.CommitmentR == null
-            || string.IsNullOrWhiteSpace(packet.Proof.NullifierHash)
+            || !P256Curve.IsCanonicalHex64(packet.Proof.NullifierHash)
             || !double.IsFinite(packet.NoisyLat)
-            || !double.IsFinite(packet.NoisyLon))
+            || packet.NoisyLat < -90.0
+            || packet.NoisyLat > 90.0
+            || !double.IsFinite(packet.NoisyLon)
+            || packet.NoisyLon < -180.0
+            || packet.NoisyLon > 180.0
+            || !Enum.IsDefined(packet.ClientClassifiedState)
+            || (packet.AccelMagnitude64 != null && packet.AccelMagnitude64.Length > 256)
+            || (packet.RssiSamplesDbm != null && packet.RssiSamplesDbm.Length > 256)
+            || (!string.IsNullOrWhiteSpace(packet.TargetPoiId) &&
+                (packet.TargetPoiId.Contains('|') || (_poiActors.Count > 0 && !_poiActors.ContainsKey(packet.TargetPoiId.Trim()))))
+            || (!string.IsNullOrWhiteSpace(packet.TargetVehicleId) &&
+                (packet.TargetVehicleId.Contains('|') || (_vehicleActors.Count > 0 && !_vehicleActors.ContainsKey(packet.TargetVehicleId.Trim())))))
         {
             Interlocked.Increment(ref _rejectedSybilCount);
             return new TelemetryProcessResult(
                 Accepted: false,
-                Reason: "Malformed telemetry packet or missing Schnorr proof",
+                Reason: "Malformed telemetry packet, invalid coordinates/enum/array bounds, or unknown target",
                 NullifierHash: packet?.Proof?.NullifierHash,
-                ServerClassifiedState: packet?.ClientClassifiedState ?? KinematicState.Idle,
+                ServerClassifiedState: Enum.IsDefined(packet?.ClientClassifiedState ?? KinematicState.Idle)
+                    ? (packet?.ClientClassifiedState ?? KinematicState.Idle)
+                    : KinematicState.Idle,
                 Features: null);
         }
+
+        long serverEpoch = _utcEpochProvider();
+        if (packet.Proof.EpochBucket < serverEpoch - MaxPastEpochBuckets
+            || packet.Proof.EpochBucket > serverEpoch + MaxFutureEpochBuckets)
+        {
+            Interlocked.Increment(ref _rejectedSybilCount);
+            return new TelemetryProcessResult(
+                Accepted: false,
+                Reason: "Telemetry proof EpochBucket is outside the server freshness window",
+                NullifierHash: packet.Proof.NullifierHash,
+                ServerClassifiedState: packet.ClientClassifiedState,
+                Features: null);
+        }
+
+        double[] accel = packet.AccelMagnitude64 ?? Array.Empty<double>();
+        double[] rssi = packet.RssiSamplesDbm ?? Array.Empty<double>();
+        double magVar = double.IsFinite(packet.MagVariance) && packet.MagVariance >= 0.0 ? packet.MagVariance : 0.0;
 
         long startTicks = Stopwatch.GetTimestamp();
         bool proofValid;
@@ -187,11 +265,20 @@ public sealed class UrbanMeshActorSystem
                 packet.NoisyLat,
                 packet.NoisyLon,
                 packet.ClientClassifiedState,
-                packet.Proof.EpochBucket);
+                packet.Proof.EpochBucket,
+                packet.TargetPoiId,
+                packet.TargetVehicleId,
+                magVar,
+                accel,
+                rssi);
 
             proofValid = SchnorrNizkVerifier.VerifyProof(packet.Proof, payloadCanonical);
         }
-        catch
+        catch (ArgumentException)
+        {
+            proofValid = false;
+        }
+        catch (FormatException)
         {
             proofValid = false;
         }
@@ -199,47 +286,61 @@ public sealed class UrbanMeshActorSystem
         double verifyMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
         RecordVerificationLatency(verifyMs);
 
-        string normalizedNullifier = packet.Proof.NullifierHash.Trim().ToLowerInvariant();
+        string normalizedNullifier = packet.Proof.NullifierHash;
         if (!proofValid)
         {
             Interlocked.Increment(ref _rejectedSybilCount);
             return new TelemetryProcessResult(
                 Accepted: false,
-                Reason: "Invalid Schnorr P-256 NIZK proof",
+                Reason: "Invalid Schnorr P-256 DLEQ/NIZK proof",
                 NullifierHash: normalizedNullifier,
                 ServerClassifiedState: packet.ClientClassifiedState,
                 Features: null);
         }
 
-        // Epoch-scoped nullifier replay check.
-        ConcurrentDictionary<string, byte> epochSet = _epochNullifiers.GetOrAdd(
-            packet.Proof.EpochBucket,
-            _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
-
-        if (!epochSet.TryAdd(normalizedNullifier, 0))
+        // Atomic in-memory + persistent epoch-scoped nullifier replay check BEFORE mutating actor state.
+        lock (_epochReplayLock)
         {
-            Interlocked.Increment(ref _rejectedSybilCount);
-            return new TelemetryProcessResult(
-                Accepted: false,
-                Reason: "Duplicate nullifier replay rejected for epoch",
-                NullifierHash: normalizedNullifier,
-                ServerClassifiedState: packet.ClientClassifiedState,
-                Features: null);
+            ConcurrentDictionary<string, byte> epochSet = _epochNullifiers.GetOrAdd(
+                packet.Proof.EpochBucket,
+                _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
+
+            if (epochSet.ContainsKey(normalizedNullifier))
+            {
+                Interlocked.Increment(ref _rejectedSybilCount);
+                return new TelemetryProcessResult(
+                    Accepted: false,
+                    Reason: "Duplicate nullifier replay rejected for epoch",
+                    NullifierHash: normalizedNullifier,
+                    ServerClassifiedState: packet.ClientClassifiedState,
+                    Features: null);
+            }
+
+            if (persistentNullifierRecorder != null &&
+                !persistentNullifierRecorder(normalizedNullifier, packet.Proof.EpochBucket, packet.HexId))
+            {
+                Interlocked.Increment(ref _rejectedSybilCount);
+                return new TelemetryProcessResult(
+                    Accepted: false,
+                    Reason: "Duplicate nullifier replay detected in persistent store",
+                    NullifierHash: normalizedNullifier,
+                    ServerClassifiedState: packet.ClientClassifiedState,
+                    Features: null);
+            }
+
+            epochSet.TryAdd(normalizedNullifier, 0);
+            PruneOldEpochsIfNeeded(serverEpoch);
         }
 
-        PruneOldEpochsIfNeeded(packet.Proof.EpochBucket);
         Interlocked.Increment(ref _verifiedProofsCount);
 
         // DSP + Kinematic HMM + RF shadow density estimation.
-        double[] accel = packet.AccelMagnitude64 ?? Array.Empty<double>();
-        double magVar = double.IsFinite(packet.MagVariance) ? Math.Max(0.0, packet.MagVariance) : 0.0;
         GaitFeatures features = Radix2Fft.ExtractFeatures(accel, magVar);
 
-        string pubX = packet.Proof.PublicKey.XHex?.Trim().ToLowerInvariant() ?? string.Empty;
-        string pubY = packet.Proof.PublicKey.YHex?.Trim().ToLowerInvariant() ?? string.Empty;
-        string sensorKey = pubX.Length > 0 && pubY.Length > 0 ? $"{pubX}:{pubY}" : normalizedNullifier;
-
+        string sensorKey = $"{packet.Proof.PublicKey.XHex}:{packet.Proof.PublicKey.YHex}";
         SensorActor sensorActor = _sensorActors.GetOrAdd(sensorKey, _ => new SensorActor());
+        Volatile.Write(ref sensorActor.LastSeenUtcTicks, DateTime.UtcNow.Ticks);
+
         KinematicState serverState;
         lock (sensorActor.Sync)
         {
@@ -248,7 +349,6 @@ public sealed class UrbanMeshActorSystem
 
         PruneSensorsIfNeeded();
 
-        double[] rssi = packet.RssiSamplesDbm ?? Array.Empty<double>();
         double rfDensity = RfShadowEstimator.EstimateDensity(rssi);
         if (!double.IsFinite(rfDensity))
         {
@@ -257,9 +357,7 @@ public sealed class UrbanMeshActorSystem
         rfDensity = Math.Clamp(rfDensity, 0.01, 0.99);
 
         // Buffer observations for target Hex / POI / Vehicle.
-        string resolvedHexId = _hexActors.ContainsKey(packet.HexId)
-            ? packet.HexId
-            : GeoHexGrid.LatLonToHexId(packet.NoisyLat, packet.NoisyLon);
+        string resolvedHexId = packet.HexId;
 
         if (_hexActors.TryGetValue(resolvedHexId, out HexActor? hexActor))
         {
@@ -271,7 +369,7 @@ public sealed class UrbanMeshActorSystem
 
         PoiActor? targetPoi = null;
         if (!string.IsNullOrWhiteSpace(packet.TargetPoiId)
-            && _poiActors.TryGetValue(packet.TargetPoiId, out PoiActor? explicitPoi))
+            && _poiActors.TryGetValue(packet.TargetPoiId.Trim(), out PoiActor? explicitPoi))
         {
             targetPoi = explicitPoi;
         }
@@ -289,7 +387,7 @@ public sealed class UrbanMeshActorSystem
         }
 
         if (!string.IsNullOrWhiteSpace(packet.TargetVehicleId)
-            && _vehicleActors.TryGetValue(packet.TargetVehicleId, out VehicleActor? vehicleActor))
+            && _vehicleActors.TryGetValue(packet.TargetVehicleId.Trim(), out VehicleActor? vehicleActor))
         {
             lock (vehicleActor.Sync)
             {
@@ -307,17 +405,42 @@ public sealed class UrbanMeshActorSystem
 
     public void ApplyShockwave(ShockwaveRequestDto req)
     {
-        if (req == null)
+        TryApplyShockwave(req, out _, out _);
+    }
+
+    public bool TryApplyShockwave(ShockwaveRequestDto? req, out string? error, out int statusCode)
+    {
+        if (req == null || string.IsNullOrWhiteSpace(req.HexId))
         {
-            return;
+            error = "HexId is required.";
+            statusCode = 400;
+            return false;
         }
 
-        string centerHexId = !string.IsNullOrWhiteSpace(req.HexId) && _hexActors.ContainsKey(req.HexId)
-            ? req.HexId
-            : "HEX-0-0";
+        string centerHexId = req.HexId.Trim();
+        if (!_hexActors.ContainsKey(centerHexId))
+        {
+            error = $"Unknown HexId '{centerHexId}'.";
+            statusCode = 404;
+            return false;
+        }
 
-        double intensity = double.IsFinite(req.Intensity) ? Math.Clamp(req.Intensity, 0.1, 3.0) : 1.0;
-        string scenario = (req.ScenarioType ?? string.Empty).Trim().ToLowerInvariant();
+        if (!double.IsFinite(req.Intensity) || req.Intensity <= 0.0 || req.Intensity > 3.0)
+        {
+            error = "Intensity must be finite and within (0, 3.0].";
+            statusCode = 400;
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(req.ScenarioType))
+        {
+            error = "ScenarioType is required.";
+            statusCode = 400;
+            return false;
+        }
+
+        double intensity = req.Intensity;
+        string scenario = req.ScenarioType.Trim().ToLowerInvariant();
 
         double centerQ, ring1Q, ring2Q;
         double centerT, ring1T, ring2T;
@@ -346,15 +469,23 @@ public sealed class UrbanMeshActorSystem
             ring1T = 0.55 * intensity;
             ring2T = 0.22 * intensity;
         }
-        else
+        else if (scenario.Contains("hospital", StringComparison.Ordinal)
+                 || scenario.Contains("surge", StringComparison.Ordinal)
+                 || scenario.Contains("pico", StringComparison.Ordinal)
+                 || scenario.Contains("demand", StringComparison.Ordinal))
         {
-            // HospitalSurge / Pico Hospitalar / generic demand spike.
             centerQ = 0.95 * intensity;
             ring1Q = 0.36 * intensity;
             ring2Q = 0.14 * intensity;
             centerT = 0.30 * intensity;
             ring1T = 0.16 * intensity;
             ring2T = 0.06 * intensity;
+        }
+        else
+        {
+            error = $"Unsupported ScenarioType '{req.ScenarioType}'.";
+            statusCode = 400;
+            return false;
         }
 
         IReadOnlyList<string> ring1 = GeoHexGrid.GetNeighbors(centerHexId);
@@ -398,6 +529,10 @@ public sealed class UrbanMeshActorSystem
                 }
             }
         }
+
+        error = null;
+        statusCode = 200;
+        return true;
     }
 
     public void UpdateVehicleKinematics(string vehicleId, double lat, double lon, double bearing, double dwellSeconds)
@@ -426,7 +561,10 @@ public sealed class UrbanMeshActorSystem
 
     public void TickSimulationStep(double dtSeconds)
     {
-        double cleanDtSec = double.IsFinite(dtSeconds) ? Math.Clamp(dtSeconds, 0.05, 60.0) : 1.0;
+        _stateLock.EnterWriteLock();
+        try
+        {
+            double cleanDtSec = double.IsFinite(dtSeconds) ? Math.Clamp(dtSeconds, 0.05, 60.0) : 1.0;
         double dtMinutes = cleanDtSec / 60.0;
         double shockDecay = Math.Exp(-0.045 * cleanDtSec);
 
@@ -675,41 +813,83 @@ public sealed class UrbanMeshActorSystem
                 };
             }
         }
+        }
+        finally
+        {
+            _stateLock.ExitWriteLock();
+        }
     }
 
     public CityBootstrapDto GetBootstrapSnapshot()
     {
-        var hexCells = new List<HexCellStateDto>(_hexActors.Count);
-        foreach (HexActor hexActor in _hexActors.Values)
+        _stateLock.EnterReadLock();
+        try
         {
-            lock (hexActor.Sync)
+            var hexCells = new List<HexCellStateDto>(_hexActors.Count);
+            foreach (HexActor hexActor in _hexActors.Values)
             {
-                hexCells.Add(hexActor.State);
+                lock (hexActor.Sync)
+                {
+                    HexCellStateDto s = hexActor.State;
+                    double[][] boundaryCopy = new double[s.BoundaryLatLon.Length][];
+                    for (int i = 0; i < s.BoundaryLatLon.Length; i++)
+                    {
+                        boundaryCopy[i] = new[] { s.BoundaryLatLon[i][0], s.BoundaryLatLon[i][1] };
+                    }
+
+                    hexCells.Add(s with { BoundaryLatLon = boundaryCopy });
+                }
             }
+            hexCells.Sort((a, b) => string.CompareOrdinal(a.HexId, b.HexId));
+
+            List<PoiStateDto> pois = SnapshotPoisInternal();
+            List<TransitVehicleStateDto> vehicles = SnapshotVehiclesInternal();
+
+            double avgMs;
+            lock (_auditLock)
+            {
+                avgMs = _avgVerificationMs;
+            }
+
+            var audit = new CryptoAuditSnapshotDto(
+                VerifiedProofsCount: Interlocked.Read(ref _verifiedProofsCount),
+                RejectedSybilCount: Interlocked.Read(ref _rejectedSybilCount),
+                AvgVerificationMs: Math.Round(avgMs, 3),
+                EpsilonBudget: EpsilonBudget);
+
+            return new CityBootstrapDto(hexCells, pois, vehicles, audit);
         }
-        hexCells.Sort((a, b) => string.CompareOrdinal(a.HexId, b.HexId));
-
-        List<PoiStateDto> pois = SnapshotPoisInternal();
-        List<TransitVehicleStateDto> vehicles = SnapshotVehiclesInternal();
-
-        double avgMs;
-        lock (_auditLock)
+        finally
         {
-            avgMs = _avgVerificationMs;
+            _stateLock.ExitReadLock();
         }
-
-        var audit = new CryptoAuditSnapshotDto(
-            VerifiedProofsCount: Interlocked.Read(ref _verifiedProofsCount),
-            RejectedSybilCount: Interlocked.Read(ref _rejectedSybilCount),
-            AvgVerificationMs: Math.Round(avgMs, 3),
-            EpsilonBudget: EpsilonBudget);
-
-        return new CityBootstrapDto(hexCells, pois, vehicles, audit);
     }
 
-    public IReadOnlyList<PoiStateDto> GetPoisSnapshot() => SnapshotPoisInternal().AsReadOnly();
+    public IReadOnlyList<PoiStateDto> GetPoisSnapshot()
+    {
+        _stateLock.EnterReadLock();
+        try
+        {
+            return SnapshotPoisInternal().AsReadOnly();
+        }
+        finally
+        {
+            _stateLock.ExitReadLock();
+        }
+    }
 
-    public IReadOnlyList<TransitVehicleStateDto> GetVehiclesSnapshot() => SnapshotVehiclesInternal().AsReadOnly();
+    public IReadOnlyList<TransitVehicleStateDto> GetVehiclesSnapshot()
+    {
+        _stateLock.EnterReadLock();
+        try
+        {
+            return SnapshotVehiclesInternal().AsReadOnly();
+        }
+        finally
+        {
+            _stateLock.ExitReadLock();
+        }
+    }
 
     private List<PoiStateDto> SnapshotPoisInternal()
     {
@@ -825,14 +1005,14 @@ public sealed class UrbanMeshActorSystem
         }
     }
 
-    private void PruneOldEpochsIfNeeded(long currentEpoch)
+    private void PruneOldEpochsIfNeeded(long serverUtcEpoch)
     {
         if (_epochNullifiers.Count <= 128)
         {
             return;
         }
 
-        long cutoff = currentEpoch - 64;
+        long cutoff = serverUtcEpoch - MaxEpochRetentionBuckets;
         foreach (long epoch in _epochNullifiers.Keys)
         {
             if (epoch < cutoff)
@@ -844,23 +1024,40 @@ public sealed class UrbanMeshActorSystem
 
     private void PruneSensorsIfNeeded()
     {
-        if (_sensorActors.Count <= 8192)
+        if (_sensorActors.Count <= _maxSensorActors)
         {
             return;
         }
 
-        int removed = 0;
-        foreach (KeyValuePair<string, SensorActor> kvp in _sensorActors)
+        if (Interlocked.CompareExchange(ref _pruningSensors, 1, 0) != 0)
         {
-            if (removed >= 1024)
+            return;
+        }
+
+        try
+        {
+            int excess = _sensorActors.Count - _maxSensorActors;
+            if (excess <= 0)
             {
-                break;
+                return;
             }
 
-            if (_sensorActors.TryRemove(kvp.Key, out _))
+            int batchSize = Math.Max(1, _maxSensorActors / 8);
+            int toRemoveCount = Math.Min(_sensorActors.Count, excess + batchSize);
+            var oldest = _sensorActors
+                .Select(kvp => (kvp.Key, Ticks: Volatile.Read(ref kvp.Value.LastSeenUtcTicks)))
+                .OrderBy(item => item.Ticks)
+                .Take(toRemoveCount)
+                .ToList();
+
+            foreach (var item in oldest)
             {
-                removed++;
+                _sensorActors.TryRemove(item.Key, out _);
             }
+        }
+        finally
+        {
+            Volatile.Write(ref _pruningSensors, 0);
         }
     }
 
@@ -1082,5 +1279,6 @@ public sealed class UrbanMeshActorSystem
     {
         public readonly object Sync = new();
         public readonly KinematicHmmClassifier Classifier = new();
+        public long LastSeenUtcTicks = DateTime.UtcNow.Ticks;
     }
 }

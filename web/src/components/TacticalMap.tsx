@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import maplibregl from "maplibre-gl";
+import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { Compass, Layers, LocateFixed } from "lucide-react";
 import {
@@ -12,10 +12,32 @@ import {
 
 const MAP_STYLE_URL =
   "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
+const FALLBACK_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {},
+  layers: [
+    {
+      id: "background",
+      type: "background",
+      paint: { "background-color": "#090B10" },
+    },
+  ],
+};
 const CURITIBA_CENTER: [number, number] = [-49.2733, -25.4284];
 const INITIAL_ZOOM = 13.2;
 const INITIAL_PITCH = 45;
 const INITIAL_BEARING = -15;
+
+function isValidCoord(lat: number, lon: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180
+  );
+}
 
 interface TacticalMapProps {
   hexCells: HexCellStateDto[];
@@ -88,6 +110,9 @@ function buildHexGeoJson(
 
   for (const cell of hexCells) {
     if (!cell.boundaryLatLon || cell.boundaryLatLon.length < 3) continue;
+    if (!cell.boundaryLatLon.every(([lat, lon]) => isValidCoord(lat, lon))) {
+      continue;
+    }
     const ring = toClosedLonLatRing(cell.boundaryLatLon);
     if (ring.length < 4) continue;
 
@@ -166,7 +191,8 @@ export default function TacticalMap({
 
   const [hoveredHex, setHoveredHex] = useState<HexCellStateDto | null>(null);
   const [is3D, setIs3D] = useState<boolean>(true);
-  const [mapLoaded, setMapLoaded] = useState<boolean>(false);
+  const [mapError, setMapError] = useState<string | null>(null);
+  const styleFallbackAppliedRef = useRef<boolean>(false);
 
   const selectedHexId = useMemo(() => {
     if (!selectedPoiId) return null;
@@ -193,21 +219,33 @@ export default function TacticalMap({
 
     destroyedRef.current = false;
     styleReadyRef.current = false;
+    styleFallbackAppliedRef.current = false;
+    setMapError(null);
 
-    const map = new maplibregl.Map({
-      container,
-      style: MAP_STYLE_URL,
-      center: CURITIBA_CENTER,
-      zoom: INITIAL_ZOOM,
-      pitch: INITIAL_PITCH,
-      bearing: INITIAL_BEARING,
-      antialias: true,
-    });
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
+        container,
+        style: MAP_STYLE_URL,
+        center: CURITIBA_CENTER,
+        zoom: INITIAL_ZOOM,
+        pitch: INITIAL_PITCH,
+        bearing: INITIAL_BEARING,
+        canvasContextAttributes: { antialias: true },
+      });
 
-    map.addControl(
-      new maplibregl.NavigationControl({ visualizePitch: true }),
-      "bottom-right"
-    );
+      map.addControl(
+        new maplibregl.NavigationControl({ visualizePitch: true }),
+        "bottom-right"
+      );
+    } catch (err) {
+      setMapError(
+        err instanceof Error
+          ? err.message
+          : "Contexto WebGL indisponível neste dispositivo."
+      );
+      return;
+    }
 
     mapRef.current = map;
 
@@ -219,11 +257,16 @@ export default function TacticalMap({
         latestSelectedHexIdRef.current
       );
 
-      if (!map.getSource("tessera-hexes")) {
+      const existingSource = map.getSource("tessera-hexes") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (!existingSource) {
         map.addSource("tessera-hexes", {
           type: "geojson",
           data: geoJson,
         });
+      } else {
+        existingSource.setData(geoJson);
       }
 
       if (!map.getLayer("hex-extrusion")) {
@@ -292,11 +335,38 @@ export default function TacticalMap({
       }
 
       styleReadyRef.current = true;
-      setMapLoaded(true);
     };
 
     map.on("style.load", ensureLayers);
     map.on("load", ensureLayers);
+    map.on("error", () => {
+      if (destroyedRef.current) return;
+      if (!styleReadyRef.current && !styleFallbackAppliedRef.current) {
+        styleFallbackAppliedRef.current = true;
+        try {
+          map.setStyle(FALLBACK_STYLE);
+        } catch {
+          setMapError("Falha ao carregar estilo cartográfico MapLibre.");
+        }
+      }
+    });
+
+    const canvas = map.getCanvas();
+    const handleContextLost = (ev: Event) => {
+      ev.preventDefault();
+      if (!destroyedRef.current) {
+        styleReadyRef.current = false;
+        setMapError("Contexto WebGL perdido. Recarregue ou reabilite aceleração gráfica.");
+      }
+    };
+    const handleContextRestored = () => {
+      if (!destroyedRef.current) {
+        setMapError(null);
+        ensureLayers();
+      }
+    };
+    canvas.addEventListener("webglcontextlost", handleContextLost);
+    canvas.addEventListener("webglcontextrestored", handleContextRestored);
 
     map.on("mousemove", "hex-extrusion", (ev) => {
       if (destroyedRef.current) return;
@@ -324,6 +394,9 @@ export default function TacticalMap({
       destroyedRef.current = true;
       styleReadyRef.current = false;
 
+      canvas.removeEventListener("webglcontextlost", handleContextLost);
+      canvas.removeEventListener("webglcontextrestored", handleContextRestored);
+
       poiMarkers.forEach(({ marker }) => marker.remove());
       poiMarkers.clear();
 
@@ -345,7 +418,7 @@ export default function TacticalMap({
     if (source) {
       source.setData(buildHexGeoJson(hexCells, selectedHexId));
     }
-  }, [hexCells, selectedHexId, mapLoaded]);
+  }, [hexCells, selectedHexId]);
 
   // Sync interactive POI wait badges
   useEffect(() => {
@@ -356,8 +429,11 @@ export default function TacticalMap({
     const existing = poiMarkersRef.current;
 
     for (const poi of pois) {
+      if (!isValidCoord(poi.lat, poi.lon)) continue;
       currentIds.add(poi.id);
-      const waitMin = poi.currentEstimate?.waitMinutes ?? 0;
+      const waitMin = Number.isFinite(poi.currentEstimate?.waitMinutes)
+        ? poi.currentEstimate.waitMinutes
+        : 0;
       const theme = waitSeverityTheme(waitMin);
       const isSelected = poi.id === selectedPoiId;
 
@@ -381,10 +457,12 @@ export default function TacticalMap({
           const latest = latestPoisMapRef.current.get(poiId);
           if (latest) {
             onSelectPoiRef.current(latest);
-            mapRef.current?.easeTo({
-              center: [latest.lon, latest.lat],
-              duration: 550,
-            });
+            if (isValidCoord(latest.lat, latest.lon)) {
+              mapRef.current?.easeTo({
+                center: [latest.lon, latest.lat],
+                duration: 550,
+              });
+            }
           }
         });
 
@@ -399,6 +477,7 @@ export default function TacticalMap({
         existing.set(poi.id, rec);
       }
 
+      rec.el.title = `${poi.name} (${poi.category})`;
       rec.marker.setLngLat([poi.lon, poi.lat]);
       rec.el.className = [
         "group flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-mono transition-all duration-200 cursor-pointer backdrop-blur-md select-none",
@@ -426,7 +505,7 @@ export default function TacticalMap({
         existing.delete(id);
       }
     });
-  }, [pois, selectedPoiId, mapLoaded]);
+  }, [pois, selectedPoiId]);
 
   // Sync live transit vehicle markers
   useEffect(() => {
@@ -437,6 +516,7 @@ export default function TacticalMap({
     const existing = vehicleMarkersRef.current;
 
     for (const v of vehicles) {
+      if (!isValidCoord(v.lat, v.lon)) continue;
       currentIds.add(v.vehicleId);
       let rec = existing.get(v.vehicleId);
 
@@ -469,9 +549,12 @@ export default function TacticalMap({
 
       rec.marker.setLngLat([v.lon, v.lat]);
       rec.arrowEl.style.color = v.colorHex || "#06B6D4";
-      rec.arrowEl.style.transform = `rotate(${Math.round(v.bearing)}deg)`;
+      const safeBearing = Number.isFinite(v.bearing) ? v.bearing : 0;
+      rec.arrowEl.style.transform = `rotate(${Math.round(safeBearing)}deg)`;
       rec.el.style.borderColor = `${v.colorHex || "#06B6D4"}88`;
-      const occ = Math.round(v.occupancyPercent);
+      const occ = Math.round(
+        Number.isFinite(v.occupancyPercent) ? v.occupancyPercent : 0
+      );
       rec.badgeEl.textContent = `${v.routeId} ${occ}%`;
       rec.badgeEl.className =
         occ >= 85
@@ -485,7 +568,7 @@ export default function TacticalMap({
         existing.delete(id);
       }
     });
-  }, [vehicles, mapLoaded]);
+  }, [vehicles]);
 
   const handleResetView = () => {
     mapRef.current?.flyTo({
@@ -509,6 +592,17 @@ export default function TacticalMap({
   return (
     <div className="relative h-full w-full overflow-hidden bg-obsidian">
       <div ref={containerRef} className="h-full w-full" />
+
+      {mapError && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-obsidian/95 p-6 text-center">
+          <div className="max-w-md rounded-lg border border-red-500/40 bg-tactical-panel p-4 font-mono text-xs text-red-200">
+            <div className="font-semibold text-red-300">
+              Viewport 3D MapLibre Indisponível
+            </div>
+            <p className="mt-1.5 text-[11px] text-slate-300">{mapError}</p>
+          </div>
+        </div>
+      )}
 
       {/* Top-left tactical Hex Hover HUD */}
       {hoveredHex && (

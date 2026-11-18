@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   Activity,
@@ -86,18 +86,26 @@ export default function TesseraDashboardPage() {
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [selectedPoiId, setSelectedPoiId] = useState<string | null>(null);
   const [sensorModalOpen, setSensorModalOpen] = useState<boolean>(false);
+  const hasLiveSnapshotRef = useRef<boolean>(false);
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
 
-    fetchBootstrap()
+    fetchBootstrap(controller.signal)
       .then((initial) => {
-        if (active) {
+        if (active && !hasLiveSnapshotRef.current) {
           setCity(initial);
           setBootstrapError(null);
         }
       })
       .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         if (active) {
           setBootstrapError(
             err instanceof Error ? err.message : "Backend indisponível"
@@ -108,6 +116,7 @@ export default function TesseraDashboardPage() {
     const disconnect = connectPulseHub(
       (snapshot) => {
         if (active) {
+          hasLiveSnapshotRef.current = true;
           setCity(snapshot);
           setBootstrapError(null);
         }
@@ -121,6 +130,7 @@ export default function TesseraDashboardPage() {
 
     return () => {
       active = false;
+      controller.abort();
       disconnect();
     };
   }, []);
@@ -322,7 +332,10 @@ export default function TesseraDashboardPage() {
           poi={selectedPoi}
           hexCell={selectedHex}
           onClose={() => setSelectedPoiId(null)}
-          onShockwaveApplied={(snapshot) => setCity(snapshot)}
+          onShockwaveApplied={(snapshot) => {
+            hasLiveSnapshotRef.current = true;
+            setCity(snapshot);
+          }}
         />
       </main>
 

@@ -8,7 +8,7 @@ Gêmeo digital urbano centrado em Curitiba (`-25.4284, -49.2733`) para estimaç�
 
 ```mermaid
 flowchart LR
-    Edge["Sensor de Campo Web / Simulador (240 Cidadãos, 8 Ônibus)"]
+    Edge["Sensor de Campo Web / Simulador (960 Cidadãos, 8 Ônibus)"]
     Edge -->|"Planar Laplace (ε=0.025) + FFT 64-pt + Schnorr P-256"| API["ASP.NET Core 8 Minimal API + SignalR (/hubs/pulse)"]
     API -->|"Verificação NIZK + Anti-Replay (Nullifier/Época)"| Mesh["UrbanMeshActorSystem (37 Hexágonos)"]
     Mesh -->|"Radix-2 FFT + HMM 4 Estados + RF Shadow"| Filters["QueueParticleFilter (N=250) & BusDwellKalmanInverter"]
@@ -33,7 +33,7 @@ flowchart LR
   - **Grafo Espaço-Temporal**: Laplaciano normalizado sobre os 37 hexágonos, filtros de Chebyshev ($T_0, T_1, T_2$) e atualização por Mínimos Quadrados Recursivos (RLS, $\lambda = 0.985$) para horizontes de `+5`, `+10` e `+15` minutos.
 - **Persistência, Simulação & Frontend 3D**
   - **SQLite WAL + Dapper** (`backend/Data/SqliteCityStore.cs`): seed automático de **18 POIs reais de Curitiba** (hospitais, supermercados, cartórios, terminais e estações-tubo) e **8 veículos** em 4 linhas expressas (`L203`, `L500`, `L607`, `L020`).
-  - **Simulador em Background** (`backend/Simulator/CitySimulationBackgroundService.cs`): tick de `1 s` simulando 240 cidadãos virtuais, 8 ônibus e injeção periódica de 1 prova Sybil adulterada a cada `10 s` para auditoria ao vivo.
+  - **Simulador em Background** (`backend/Simulator/CitySimulationBackgroundService.cs`): tick de `1 s` simulando 960 cidadãos virtuais, 8 ônibus e injeção periódica de 1 prova Sybil adulterada a cada `10 s` para auditoria ao vivo.
   - **Dashboard Tático 3D** (`web/`): Next.js 14, Tailwind CSS e MapLibre GL (`fill-extrusion` 3D por pressão de fila), gaveta de inspeção com *Fan Chart* SVG (`P10–P90`), gatilhos de *Shockwave Urbano* e modal de Sensor de Campo com captura de acelerômetro / gerador sintético e espectro FFT em `<canvas>`.
 
 ---
@@ -47,6 +47,7 @@ tessera/
 ├── docker-compose.yml
 ├── Tessera.sln
 ├── backend/
+│   ├── Dockerfile
 │   ├── Tessera.Api.csproj
 │   ├── Program.cs
 │   ├── Domain/Contracts.cs
@@ -78,7 +79,7 @@ tessera/
 - `POST /api/v1/telemetry/ingest` — recebe `TelemetryPacketDto`, valida prova Schnorr P-256 + anti-replay no SQLite e atualiza a malha de atores.
 - `POST /api/v1/simulation/shockwave` — injeta cenários urbanos (`Storm`, `BusFailure`, `HospitalSurge`) em um hexágono e vizinhos.
 - `GET /api/v1/pois/{id}/history` — série histórica persistida em `queue_snapshots`.
-- **SignalR Hub**: `/hubs/pulse` (evento broadcast `"ReceiveCityUpdate"` a cada tick).
+- **SignalR Hub**: `/hubs/pulse` (evento broadcast `"ReceiveCityUpdate"` a cada tick; métodos invocáveis `RequestSnapshot`, `SubscribePoi(poiId)`, `UnsubscribePoi(poiId)`).
 
 ---
 

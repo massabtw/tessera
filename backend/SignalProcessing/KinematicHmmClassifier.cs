@@ -47,11 +47,11 @@ public class KinematicHmmClassifier
     {
         ArgumentNullException.ThrowIfNull(f);
 
-        double safeStep = Math.Sqrt(Math.Max(0.0, double.IsFinite(f.StepBandEnergy) ? f.StepBandEnergy : 0.0));
-        double safeChassis = Math.Sqrt(Math.Max(0.0, double.IsFinite(f.ChassisBandEnergy) ? f.ChassisBandEnergy : 0.0));
+        double safeStep = Math.Clamp(Math.Sqrt(Math.Max(0.0, double.IsFinite(f.StepBandEnergy) ? f.StepBandEnergy : 0.0)), 0.0, 1e6);
+        double safeChassis = Math.Clamp(Math.Sqrt(Math.Max(0.0, double.IsFinite(f.ChassisBandEnergy) ? f.ChassisBandEnergy : 0.0)), 0.0, 1e6);
         double safeDuty = Math.Clamp(double.IsFinite(f.MicroStepDutyCycle) ? f.MicroStepDutyCycle : 0.0, 0.0, 1.0);
         double safeEntropy = Math.Clamp(double.IsFinite(f.SpectralEntropy) ? f.SpectralEntropy : 0.5, 0.0, 1.0);
-        double safeVar = Math.Sqrt(Math.Max(0.0, double.IsFinite(magVariance) ? magVariance : 0.0));
+        double safeVar = Math.Clamp(Math.Sqrt(Math.Max(0.0, double.IsFinite(magVariance) ? magVariance : 0.0)), 0.0, 1e6);
 
         Span<double> obs = stackalloc double[5]
         {
@@ -88,19 +88,42 @@ public class KinematicHmmClassifier
         {
             Span<double> nextAlpha = stackalloc double[StateCount];
             double sum = 0.0;
+            bool finiteMax = double.IsFinite(maxLogEmit);
 
             for (int j = 0; j < StateCount; j++)
             {
                 double predicted = 0.0;
                 for (int i = 0; i < StateCount; i++)
                 {
-                    predicted += _alpha[i] * TransitionMatrix[i, j];
+                    double a = double.IsFinite(_alpha[i]) ? _alpha[i] : 0.25;
+                    predicted += a * TransitionMatrix[i, j];
                 }
 
-                double emission = Math.Exp(logEmits[j] - maxLogEmit);
+                double emission = 1.0;
+                if (finiteMax)
+                {
+                    double diff = logEmits[j] - maxLogEmit;
+                    emission = double.IsFinite(diff) ? Math.Exp(diff) : 0.0;
+                }
+
                 double val = Math.Max(predicted * emission, MinProbFloor);
+                if (!double.IsFinite(val))
+                {
+                    val = MinProbFloor;
+                }
+
                 nextAlpha[j] = val;
                 sum += val;
+            }
+
+            if (!double.IsFinite(sum) || sum <= 0.0)
+            {
+                for (int j = 0; j < StateCount; j++)
+                {
+                    _alpha[j] = 0.25;
+                }
+
+                return KinematicState.Idle;
             }
 
             double normSum = 0.0;
@@ -108,6 +131,16 @@ public class KinematicHmmClassifier
             {
                 _alpha[j] = Math.Max(nextAlpha[j] / sum, MinProbFloor);
                 normSum += _alpha[j];
+            }
+
+            if (!double.IsFinite(normSum) || normSum <= 0.0)
+            {
+                for (int j = 0; j < StateCount; j++)
+                {
+                    _alpha[j] = 0.25;
+                }
+
+                return KinematicState.Idle;
             }
 
             int bestState = 0;

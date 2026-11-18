@@ -12,7 +12,7 @@ namespace Tessera.Api.Simulator;
 
 public sealed class CitySimulationBackgroundService : BackgroundService
 {
-    private const int CitizenCount = 240;
+    private const int CitizenCount = 960;
     private const int CohortBatchSize = 16;
 
     private readonly UrbanMeshActorSystem _actorSystem;
@@ -34,79 +34,98 @@ public sealed class CitySimulationBackgroundService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var pois = _actorSystem.GetPoisSnapshot();
-        var vehicles = _actorSystem.GetVehiclesSnapshot();
-
-        var citizens = InitializeCitizens(pois.Count, vehicles.Count);
-        var busStates = InitializeBusStates(vehicles);
-        var rng = Random.Shared;
-
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        long tick = 0;
-
-        while (await timer.WaitForNextTickAsync(stoppingToken))
+        try
         {
-            try
+            var pois = _actorSystem.GetPoisSnapshot();
+            var vehicles = _actorSystem.GetVehiclesSnapshot();
+
+            var citizens = InitializeCitizens(pois.Count, vehicles.Count);
+            var busStates = InitializeBusStates(vehicles);
+            var rng = Random.Shared;
+
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            long tick = 0;
+
+            while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                tick++;
-
-                pois = _actorSystem.GetPoisSnapshot();
-                vehicles = _actorSystem.GetVehiclesSnapshot();
-
-                UpdateBusKinematics(busStates, 1.0, rng);
-                AdvanceCitizenStateMachines(citizens, pois, busStates, tick, rng);
-
-                int startIndex = (int)((tick * CohortBatchSize) % CitizenCount);
-                long baseEpochBucket = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 10;
-
-                for (int offset = 0; offset < CohortBatchSize; offset++)
+                try
                 {
-                    var citizen = citizens[(startIndex + offset) % CitizenCount];
-                    var packet = BuildValidTelemetryPacket(citizen, pois, busStates, baseEpochBucket, rng);
-                    _actorSystem.ProcessTelemetry(packet);
-                }
+                    tick++;
 
-                if (tick % 10 == 0 && pois.Count > 0)
+                    pois = _actorSystem.GetPoisSnapshot();
+                    vehicles = _actorSystem.GetVehiclesSnapshot();
+
+                    UpdateBusKinematics(busStates, 1.0, rng);
+                    AdvanceCitizenStateMachines(citizens, pois, busStates, tick, rng);
+
+                    int startIndex = (int)((tick * CohortBatchSize) % CitizenCount);
+                    long baseEpochBucket = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / UrbanMeshActorSystem.EpochBucketSeconds;
+
+                    for (int offset = 0; offset < CohortBatchSize; offset++)
+                    {
+                        var citizen = citizens[(startIndex + offset) % CitizenCount];
+                        if (citizen.LastSubmittedEpochBucket == baseEpochBucket)
+                        {
+                            continue;
+                        }
+
+                        var packet = BuildValidTelemetryPacket(citizen, pois, busStates, baseEpochBucket, rng);
+                        _actorSystem.ProcessTelemetry(packet);
+                    }
+
+                    if (tick % 10 == 0 && pois.Count > 0)
+                    {
+                        var targetCitizen = citizens[(int)(tick % CitizenCount)];
+                        var sybilPacket = BuildTamperedSybilPacket(targetCitizen, pois, baseEpochBucket, rng);
+                        _actorSystem.ProcessTelemetry(sybilPacket);
+                    }
+
+                    _actorSystem.TickSimulationStep(1.0);
+
+                    if (tick % 5 == 0)
+                    {
+                        _store.SaveQueueSnapshots(_actorSystem.GetPoisSnapshot());
+                    }
+
+                    var snapshot = _actorSystem.GetBootstrapSnapshot();
+                    await _hubContext.Clients.All.SendAsync("ReceiveCityUpdate", snapshot, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    var targetCitizen = citizens[(int)(tick % CitizenCount)];
-                    var sybilPacket = BuildTamperedSybilPacket(targetCitizen, pois, baseEpochBucket, rng);
-                    _actorSystem.ProcessTelemetry(sybilPacket);
+                    break;
                 }
-
-                _actorSystem.TickSimulationStep(1.0);
-
-                if (tick % 5 == 0)
+                catch (Exception ex)
                 {
-                    _store.SaveQueueSnapshots(_actorSystem.GetPoisSnapshot());
+                    _logger.LogError(ex, "Error during Tessera simulation tick {Tick}.", tick);
                 }
-
-                var snapshot = _actorSystem.GetBootstrapSnapshot();
-                await _hubContext.Clients.All.SendAsync("ReceiveCityUpdate", snapshot, stoppingToken);
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error during Tessera simulation tick {Tick}.", tick);
-            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Clean graceful shutdown.
         }
     }
 
     private static List<VirtualCitizen> InitializeCitizens(int poiCount, int vehicleCount)
     {
         var citizens = new List<VirtualCitizen>(CitizenCount);
-        var nMinusOne = P256Curve.N - BigInteger.One;
         var rng = Random.Shared;
-        int transitCitizenStart = 192;
+        int transitCitizenStart = (CitizenCount * 4) / 5;
+        Span<byte> keyBytes = stackalloc byte[32];
 
         for (int i = 0; i < CitizenCount; i++)
         {
-            Span<byte> keyBytes = stackalloc byte[32];
-            RandomNumberGenerator.Fill(keyBytes);
-            var rawKey = new BigInteger(keyBytes, isUnsigned: true, isBigEndian: true);
-            var secretKey = (rawKey % nMinusOne) + BigInteger.One;
+            BigInteger secretKey;
+            while (true)
+            {
+                RandomNumberGenerator.Fill(keyBytes);
+                var rawKey = new BigInteger((ReadOnlySpan<byte>)keyBytes, isUnsigned: true, isBigEndian: true);
+                if (rawKey >= BigInteger.One && rawKey < P256Curve.N)
+                {
+                    secretKey = rawKey;
+                    break;
+                }
+            }
 
             bool isTransitRider = i >= transitCitizenStart && vehicleCount > 0;
             int targetIndex = isTransitRider
@@ -389,10 +408,6 @@ public sealed class CitySimulationBackgroundService : BackgroundService
         var (noisyLat, noisyLon, _) = GeoIndistinguishability.ApplyPlanarLaplace(trueLat, trueLon, 0.025);
 
         long epochBucket = baseEpochBucket;
-        if (epochBucket <= citizen.LastSubmittedEpochBucket)
-        {
-            epochBucket = citizen.LastSubmittedEpochBucket + 1;
-        }
         citizen.LastSubmittedEpochBucket = epochBucket;
 
         var accel64 = GenerateAccelWaveform64(citizen.State, citizen.PhaseOffset, rng);
@@ -404,7 +419,12 @@ public sealed class CitySimulationBackgroundService : BackgroundService
             noisyLat,
             noisyLon,
             citizen.State,
-            epochBucket);
+            epochBucket,
+            targetPoiId,
+            targetVehicleId,
+            magVariance,
+            accel64,
+            rssiSamples);
 
         var proof = SchnorrNizkVerifier.GenerateProof(
             citizen.SecretKey,
@@ -445,7 +465,12 @@ public sealed class CitySimulationBackgroundService : BackgroundService
             noisyLat,
             noisyLon,
             KinematicState.Queueing,
-            epochBucket);
+            epochBucket,
+            poi.Id,
+            null,
+            magVariance,
+            accel64,
+            rssiSamples);
 
         var validProof = SchnorrNizkVerifier.GenerateProof(
             citizen.SecretKey,
@@ -567,7 +592,8 @@ public sealed class CitySimulationBackgroundService : BackgroundService
         double a = Math.Sin(dLat / 2.0) * Math.Sin(dLat / 2.0)
             + Math.Cos(lat1 * (Math.PI / 180.0)) * Math.Cos(lat2 * (Math.PI / 180.0))
             * Math.Sin(dLon / 2.0) * Math.Sin(dLon / 2.0);
-        double c = 2.0 * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1.0 - a));
+        double clampedA = Math.Clamp(a, 0.0, 1.0);
+        double c = 2.0 * Math.Atan2(Math.Sqrt(clampedA), Math.Sqrt(1.0 - clampedA));
         return r * c;
     }
 

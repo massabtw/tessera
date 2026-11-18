@@ -21,10 +21,12 @@ web/.next/
 web/out/
 .next/
 
+# TypeScript
+*.tsbuildinfo
+
 # Environment & OS
 .env
-.env.local
-.env*.local
+.env.*
+!.env.example
 .DS_Store
 Thumbs.db
-/~/

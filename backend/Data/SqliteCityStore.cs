@@ -13,106 +13,178 @@ public record PoiHistoryPointDto(
     double WaitP90,
     double RfDensity);
 
-public sealed class SqliteCityStore
+public sealed class SqliteCityStore : IDisposable
 {
     private readonly string _connectionString;
+    private readonly bool _isInMemory;
     private readonly object _dbLock = new();
+    private SqliteConnection? _inMemoryConnection;
+    private int _snapshotWriteCount;
+    private int _nullifierWriteCount;
+    private bool _disposed;
 
     public SqliteCityStore(string dbPath = "tessera.db")
     {
         var resolvedPath = string.IsNullOrWhiteSpace(dbPath) ? "tessera.db" : dbPath;
-        var directory = Path.GetDirectoryName(resolvedPath);
-        if (!string.IsNullOrWhiteSpace(directory))
+        _isInMemory = resolvedPath.Equals(":memory:", StringComparison.OrdinalIgnoreCase);
+
+        if (!_isInMemory)
         {
-            Directory.CreateDirectory(directory);
+            var directory = Path.GetDirectoryName(resolvedPath);
+            if (!string.IsNullOrWhiteSpace(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
         }
 
         var builder = new SqliteConnectionStringBuilder
         {
             DataSource = resolvedPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared
+            Cache = SqliteCacheMode.Default
         };
         _connectionString = builder.ToString();
+
+        if (_isInMemory)
+        {
+            _inMemoryConnection = new SqliteConnection(_connectionString);
+            _inMemoryConnection.Open();
+            _inMemoryConnection.Execute("PRAGMA busy_timeout = 5000;");
+        }
     }
 
-    private SqliteConnection OpenConnection()
+    private (SqliteConnection Connection, bool ShouldDispose) AcquireConnection()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_isInMemory)
+        {
+            if (_inMemoryConnection is null)
+            {
+                _inMemoryConnection = new SqliteConnection(_connectionString);
+                _inMemoryConnection.Open();
+                _inMemoryConnection.Execute("PRAGMA busy_timeout = 5000;");
+            }
+
+            return (_inMemoryConnection, false);
+        }
+
         var connection = new SqliteConnection(_connectionString);
         connection.Open();
         connection.Execute("PRAGMA busy_timeout = 5000;");
-        return connection;
+        return (connection, true);
+    }
+
+    public void Dispose()
+    {
+        lock (_dbLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_inMemoryConnection is not null)
+            {
+                _inMemoryConnection.Dispose();
+                _inMemoryConnection = null;
+            }
+
+            if (!_isInMemory)
+            {
+                using var poolKey = new SqliteConnection(_connectionString);
+                SqliteConnection.ClearPool(poolKey);
+            }
+        }
     }
 
     public void InitializeAndSeed()
     {
         lock (_dbLock)
         {
-            using var conn = OpenConnection();
-            conn.Execute("PRAGMA journal_mode = WAL;");
-            conn.Execute("PRAGMA synchronous = NORMAL;");
-
-            conn.Execute(@"
-                CREATE TABLE IF NOT EXISTS pois (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    hex_id TEXT NOT NULL,
-                    lat REAL NOT NULL,
-                    lon REAL NOT NULL,
-                    server_count INTEGER NOT NULL,
-                    initial_queue_length REAL NOT NULL,
-                    initial_wait_minutes REAL NOT NULL,
-                    initial_service_rate REAL NOT NULL,
-                    initial_rf_density REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS telemetry_nullifiers (
-                    nullifier_hash TEXT NOT NULL,
-                    epoch_bucket INTEGER NOT NULL,
-                    hex_id TEXT NOT NULL,
-                    recorded_at_utc TEXT NOT NULL,
-                    PRIMARY KEY (nullifier_hash, epoch_bucket)
-                );
-
-                CREATE TABLE IF NOT EXISTS queue_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    poi_id TEXT NOT NULL,
-                    timestamp_utc TEXT NOT NULL,
-                    queue_length REAL NOT NULL,
-                    wait_minutes REAL NOT NULL,
-                    wait_p10 REAL NOT NULL,
-                    wait_p90 REAL NOT NULL,
-                    rf_density REAL NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_queue_snapshots_poi_id
-                    ON queue_snapshots (poi_id, id DESC);
-            ");
-
-            var existingPoiCount = conn.ExecuteScalar<long>("SELECT COUNT(1) FROM pois;");
-            if (existingPoiCount == 0)
+            var (conn, shouldDispose) = AcquireConnection();
+            try
             {
-                var seedPois = BuildSeedPois();
-                using var tx = conn.BeginTransaction();
+                if (!_isInMemory)
+                {
+                    conn.Execute("PRAGMA journal_mode = WAL;");
+                }
+
+                conn.Execute("PRAGMA synchronous = NORMAL;");
+
                 conn.Execute(@"
-                    INSERT INTO pois (
-                        id, name, category, hex_id, lat, lon, server_count,
-                        initial_queue_length, initial_wait_minutes, initial_service_rate, initial_rf_density
-                    ) VALUES (
-                        @Id, @Name, @Category, @HexId, @Lat, @Lon, @ServerCount,
-                        @InitialQueueLength, @InitialWaitMinutes, @InitialServiceRate, @InitialRfDensity
-                    );",
-                    seedPois,
-                    transaction: tx);
-                tx.Commit();
-            }
+                    CREATE TABLE IF NOT EXISTS pois (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        hex_id TEXT NOT NULL,
+                        lat REAL NOT NULL,
+                        lon REAL NOT NULL,
+                        server_count INTEGER NOT NULL,
+                        initial_queue_length REAL NOT NULL,
+                        initial_wait_minutes REAL NOT NULL,
+                        initial_service_rate REAL NOT NULL,
+                        initial_rf_density REAL NOT NULL
+                    );
 
-            var snapshotCount = conn.ExecuteScalar<long>("SELECT COUNT(1) FROM queue_snapshots;");
-            if (snapshotCount == 0)
+                    CREATE TABLE IF NOT EXISTS telemetry_nullifiers (
+                        nullifier_hash TEXT NOT NULL,
+                        epoch_bucket INTEGER NOT NULL,
+                        hex_id TEXT NOT NULL,
+                        recorded_at_utc TEXT NOT NULL,
+                        PRIMARY KEY (nullifier_hash, epoch_bucket)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_nullifiers_epoch
+                        ON telemetry_nullifiers (epoch_bucket);
+
+                    CREATE TABLE IF NOT EXISTS queue_snapshots (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        poi_id TEXT NOT NULL,
+                        timestamp_utc TEXT NOT NULL,
+                        queue_length REAL NOT NULL,
+                        wait_minutes REAL NOT NULL,
+                        wait_p10 REAL NOT NULL,
+                        wait_p90 REAL NOT NULL,
+                        rf_density REAL NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_queue_snapshots_poi_id
+                        ON queue_snapshots (poi_id, id DESC);
+                ");
+
+                var existingPoiCount = conn.ExecuteScalar<long>("SELECT COUNT(1) FROM pois;");
+                if (existingPoiCount == 0)
+                {
+                    var seedPois = BuildSeedPois();
+                    using var tx = conn.BeginTransaction();
+                    conn.Execute(@"
+                        INSERT INTO pois (
+                            id, name, category, hex_id, lat, lon, server_count,
+                            initial_queue_length, initial_wait_minutes, initial_service_rate, initial_rf_density
+                        ) VALUES (
+                            @Id, @Name, @Category, @HexId, @Lat, @Lon, @ServerCount,
+                            @InitialQueueLength, @InitialWaitMinutes, @InitialServiceRate, @InitialRfDensity
+                        );",
+                        seedPois,
+                        transaction: tx);
+                    tx.Commit();
+                }
+
+                var snapshotCount = conn.ExecuteScalar<long>("SELECT COUNT(1) FROM queue_snapshots;");
+                if (snapshotCount == 0)
+                {
+                    var initialPois = LoadPoisInternal(conn);
+                    SaveQueueSnapshotsInternal(conn, initialPois);
+                }
+            }
+            finally
             {
-                var initialPois = LoadPoisInternal(conn);
-                SaveQueueSnapshotsInternal(conn, initialPois);
+                if (shouldDispose)
+                {
+                    conn.Dispose();
+                }
             }
         }
     }
@@ -121,8 +193,18 @@ public sealed class SqliteCityStore
     {
         lock (_dbLock)
         {
-            using var conn = OpenConnection();
-            return LoadPoisInternal(conn);
+            var (conn, shouldDispose) = AcquireConnection();
+            try
+            {
+                return LoadPoisInternal(conn);
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    conn.Dispose();
+                }
+            }
         }
     }
 
@@ -238,21 +320,39 @@ public sealed class SqliteCityStore
 
         lock (_dbLock)
         {
-            using var conn = OpenConnection();
-            var inserted = conn.Execute(@"
-                INSERT OR IGNORE INTO telemetry_nullifiers (
-                    nullifier_hash, epoch_bucket, hex_id, recorded_at_utc
-                ) VALUES (
-                    @NullifierHash, @EpochBucket, @HexId, @RecordedAtUtc
-                );",
-                new
+            var (conn, shouldDispose) = AcquireConnection();
+            try
+            {
+                var inserted = conn.Execute(@"
+                    INSERT OR IGNORE INTO telemetry_nullifiers (
+                        nullifier_hash, epoch_bucket, hex_id, recorded_at_utc
+                    ) VALUES (
+                        @NullifierHash, @EpochBucket, @HexId, @RecordedAtUtc
+                    );",
+                    new
+                    {
+                        NullifierHash = nullifierHash.Trim().ToLowerInvariant(),
+                        EpochBucket = epochBucket,
+                        HexId = hexId,
+                        RecordedAtUtc = DateTime.UtcNow.ToString("O")
+                    });
+
+                if (inserted > 0 && ++_nullifierWriteCount % 500 == 0 && epochBucket > 1440)
                 {
-                    NullifierHash = nullifierHash.Trim().ToLowerInvariant(),
-                    EpochBucket = epochBucket,
-                    HexId = hexId,
-                    RecordedAtUtc = DateTime.UtcNow.ToString("O")
-                });
-            return inserted > 0;
+                    conn.Execute(
+                        "DELETE FROM telemetry_nullifiers WHERE epoch_bucket < @CutoffEpoch;",
+                        new { CutoffEpoch = epochBucket - 1440 });
+                }
+
+                return inserted > 0;
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    conn.Dispose();
+                }
+            }
         }
     }
 
@@ -271,8 +371,58 @@ public sealed class SqliteCityStore
 
         lock (_dbLock)
         {
-            using var conn = OpenConnection();
-            SaveQueueSnapshotsInternal(conn, poiList);
+            var (conn, shouldDispose) = AcquireConnection();
+            try
+            {
+                SaveQueueSnapshotsInternal(conn, poiList);
+                if (++_snapshotWriteCount % 20 == 0)
+                {
+                    // Retain at most the newest 500 snapshots per POI to bound DB growth.
+                    conn.Execute(@"
+                        DELETE FROM queue_snapshots
+                        WHERE id IN (
+                            SELECT id FROM (
+                                SELECT id, ROW_NUMBER() OVER (PARTITION BY poi_id ORDER BY id DESC) AS rn
+                                FROM queue_snapshots
+                            ) ranked
+                            WHERE ranked.rn > 500
+                        );");
+                }
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    conn.Dispose();
+                }
+            }
+        }
+    }
+
+    public bool PoiExists(string poiId)
+    {
+        if (string.IsNullOrWhiteSpace(poiId))
+        {
+            return false;
+        }
+
+        lock (_dbLock)
+        {
+            var (conn, shouldDispose) = AcquireConnection();
+            try
+            {
+                var found = conn.ExecuteScalar<long>(
+                    "SELECT COUNT(1) FROM pois WHERE id = @PoiId;",
+                    new { PoiId = poiId.Trim() });
+                return found > 0;
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    conn.Dispose();
+                }
+            }
         }
     }
 
@@ -286,31 +436,41 @@ public sealed class SqliteCityStore
         var clampedLimit = Math.Clamp(limit, 1, 500);
         lock (_dbLock)
         {
-            using var conn = OpenConnection();
-            var rows = conn.Query<HistoryRow>(@"
-                SELECT
-                    timestamp_utc AS TimestampUtc,
-                    queue_length AS QueueLength,
-                    wait_minutes AS WaitMinutes,
-                    wait_p10 AS WaitP10,
-                    wait_p90 AS WaitP90,
-                    rf_density AS RfDensity
-                FROM queue_snapshots
-                WHERE poi_id = @PoiId
-                ORDER BY id DESC
-                LIMIT @Limit;",
-                new { PoiId = poiId, Limit = clampedLimit }).ToList();
+            var (conn, shouldDispose) = AcquireConnection();
+            try
+            {
+                var rows = conn.Query<HistoryRow>(@"
+                    SELECT
+                        timestamp_utc AS TimestampUtc,
+                        queue_length AS QueueLength,
+                        wait_minutes AS WaitMinutes,
+                        wait_p10 AS WaitP10,
+                        wait_p90 AS WaitP90,
+                        rf_density AS RfDensity
+                    FROM queue_snapshots
+                    WHERE poi_id = @PoiId
+                    ORDER BY id DESC
+                    LIMIT @Limit;",
+                    new { PoiId = poiId.Trim(), Limit = clampedLimit }).ToList();
 
-            rows.Reverse();
-            return rows
-                .Select(r => new PoiHistoryPointDto(
-                    r.TimestampUtc,
-                    r.QueueLength,
-                    r.WaitMinutes,
-                    r.WaitP10,
-                    r.WaitP90,
-                    r.RfDensity))
-                .ToList();
+                rows.Reverse();
+                return rows
+                    .Select(r => new PoiHistoryPointDto(
+                        r.TimestampUtc,
+                        r.QueueLength,
+                        r.WaitMinutes,
+                        r.WaitP10,
+                        r.WaitP90,
+                        r.RfDensity))
+                    .ToList();
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    conn.Dispose();
+                }
+            }
         }
     }
 

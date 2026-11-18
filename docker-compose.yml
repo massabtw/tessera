@@ -1,20 +1,21 @@
 services:
   tessera-backend:
-    image: mcr.microsoft.com/dotnet/sdk:8.0
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
     container_name: tessera-backend
-    working_dir: /data
+    user: "1654:1654"
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "5080:5080"
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_URLS: http://0.0.0.0:5080
-      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       TESSERA_DB_PATH: /data/tessera.db
+      TESSERA_CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
     volumes:
-      - ./backend:/src:ro
       - tessera-sqlite-data:/data
-    command: >
-      bash -c "rm -rf /tmp/tessera-src && mkdir -p /tmp/tessera-src && cp -r /src/. /tmp/tessera-src/ && rm -rf /tmp/tessera-src/bin /tmp/tessera-src/obj && dotnet run --project /tmp/tessera-src/Tessera.Api.csproj -c Release"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:5080/health || exit 1"]
       interval: 10s
@@ -30,6 +31,9 @@ services:
       args:
         NEXT_PUBLIC_API_URL: http://localhost:5080
     container_name: tessera-web
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "3000:3000"
     environment:
@@ -38,6 +42,12 @@ services:
     depends_on:
       tessera-backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     restart: unless-stopped
 
 volumes:

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -83,6 +83,7 @@ export default function PoiInspectorDrawer({
 }: PoiInspectorDrawerProps) {
   const [history, setHistory] = useState<PoiHistoryPointDto[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [activeHoverIdx, setActiveHoverIdx] = useState<number | null>(null);
   const [shockwaveBusy, setShockwaveBusy] = useState<string | null>(null);
   const [shockwaveFeedback, setShockwaveFeedback] = useState<{
@@ -91,68 +92,106 @@ export default function PoiInspectorDrawer({
   } | null>(null);
 
   const poiId = poi?.id ?? null;
+  const activePoiIdRef = useRef<string | null>(poiId);
+  const mountedRef = useRef<boolean>(true);
+  const shockwaveBusyRef = useRef<boolean>(false);
+
+  activePoiIdRef.current = poiId;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setShockwaveFeedback(null);
+    setActiveHoverIdx(null);
+    setHistoryError(null);
+
     if (!poiId) {
       setHistory([]);
-      setShockwaveFeedback(null);
+      setLoadingHistory(false);
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setLoadingHistory(true);
-    fetchPoiHistory(poiId)
+    fetchPoiHistory(poiId, controller.signal)
       .then((res) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setHistory(res.history ?? []);
+          setHistoryError(null);
         }
       })
-      .catch(() => {
-        if (!cancelled) {
-          setHistory([]);
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
         }
+        setHistory([]);
+        setHistoryError(
+          err instanceof Error ? err.message : "Falha ao carregar histórico."
+        );
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setLoadingHistory(false);
         }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [poiId]);
 
   const chartPoints = useMemo<FanChartPoint[]>(() => {
     if (!poi) return [];
 
+    const safeNonNeg = (v: unknown): number =>
+      typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : 0;
+
     const est = poi.currentEstimate;
+    const estWait = safeNonNeg(est?.waitMinutes);
+    const estP10 = safeNonNeg(est?.waitP10);
+    const estP90 = Math.max(estWait, safeNonNeg(est?.waitP90));
+    const estConf =
+      typeof est?.confidence === "number" && Number.isFinite(est.confidence)
+        ? Math.min(1, Math.max(0, est.confidence))
+        : 0.5;
+
     const recentHist = history.slice(-3);
-    const pts: FanChartPoint[] = recentHist.map((h, i) => ({
-      label: `-${(recentHist.length - i) * 1}m`,
-      wait: Math.max(0, h.waitMinutes),
-      p10: Math.max(0, h.waitP10),
-      p90: Math.max(h.waitMinutes, h.waitP90),
-      isForecast: false,
-    }));
+    const pts: FanChartPoint[] = recentHist.map((h, i) => {
+      const hw = safeNonNeg(h.waitMinutes);
+      return {
+        label: `-${(recentHist.length - i) * 1}m`,
+        wait: hw,
+        p10: safeNonNeg(h.waitP10),
+        p90: Math.max(hw, safeNonNeg(h.waitP90)),
+        isForecast: false,
+      };
+    });
 
     pts.push({
       label: "Agora",
-      wait: Math.max(0, est.waitMinutes),
-      p10: Math.max(0, est.waitP10),
-      p90: Math.max(est.waitMinutes, est.waitP90),
+      wait: estWait,
+      p10: estP10,
+      p90: estP90,
       isForecast: false,
     });
 
     const baseHalfSpread = Math.max(
       1.0,
-      (est.waitP90 - est.waitP10) * 0.5,
-      est.waitMinutes * (0.22 + (1 - est.confidence) * 0.25)
+      (estP90 - estP10) * 0.5,
+      estWait * (0.22 + (1 - estConf) * 0.25)
     );
 
-    const f5 = poi.forecastPlus5_10_15Min?.[0] ?? est.waitMinutes;
-    const f10 = poi.forecastPlus5_10_15Min?.[1] ?? f5;
-    const f15 = poi.forecastPlus5_10_15Min?.[2] ?? f10;
+    const f5 = safeNonNeg(poi.forecastPlus5_10_15Min?.[0] ?? estWait);
+    const f10 = safeNonNeg(poi.forecastPlus5_10_15Min?.[1] ?? f5);
+    const f15 = safeNonNeg(poi.forecastPlus5_10_15Min?.[2] ?? f10);
     const forecasts = [
       { label: "+5m", val: f5, mult: 1.25 },
       { label: "+10m", val: f10, mult: 1.65 },
@@ -160,7 +199,7 @@ export default function PoiInspectorDrawer({
     ];
 
     for (const f of forecasts) {
-      const w = Math.max(0, f.val);
+      const w = safeNonNeg(f.val);
       const half = baseHalfSpread * f.mult;
       pts.push({
         label: f.label,
@@ -177,11 +216,12 @@ export default function PoiInspectorDrawer({
   if (!poi) return null;
 
   const est = poi.currentEstimate;
-  const maxVal = Math.max(
+  const finiteMax = Math.max(
     12,
-    ...chartPoints.map((p) => p.p90 * 1.15),
-    ...chartPoints.map((p) => p.wait * 1.2)
+    ...chartPoints.map((p) => (Number.isFinite(p.p90) ? p.p90 * 1.15 : 0)),
+    ...chartPoints.map((p) => (Number.isFinite(p.wait) ? p.wait * 1.2 : 0))
   );
+  const maxVal = Number.isFinite(finiteMax) && finiteMax > 0 ? finiteMax : 12;
 
   // SVG Fan Chart geometry
   const svgW = 360;
@@ -227,37 +267,49 @@ export default function PoiInspectorDrawer({
 
   const nowIndex = chartPoints.findIndex((p) => p.label === "Agora");
   const activePoint =
-    activeHoverIdx !== null
+    activeHoverIdx !== null && activeHoverIdx < chartPoints.length
       ? chartPoints[activeHoverIdx]
       : chartPoints[chartPoints.length - 1];
 
   const handleShockwave = async (cfg: ShockwaveButtonConfig) => {
-    if (!poi || shockwaveBusy) return;
+    if (!poi || shockwaveBusyRef.current) return;
+    const targetPoiId = poi.id;
+    const targetHexId = poi.hexId;
+    shockwaveBusyRef.current = true;
     setShockwaveBusy(cfg.scenarioType);
     setShockwaveFeedback(null);
     try {
       const res = await postShockwave({
-        hexId: poi.hexId,
+        hexId: targetHexId,
         scenarioType: cfg.scenarioType,
         intensity: cfg.intensity,
       });
+      if (!mountedRef.current) return;
       if (res.snapshot && onShockwaveApplied) {
         onShockwaveApplied(res.snapshot);
       }
-      setShockwaveFeedback({
-        ok: true,
-        message: `Onda de choque "${cfg.label}" aplicada em ${poi.hexId}`,
-      });
+      if (activePoiIdRef.current === targetPoiId) {
+        setShockwaveFeedback({
+          ok: true,
+          message: `Onda de choque "${cfg.label}" aplicada em ${targetHexId}`,
+        });
+      }
     } catch (err) {
-      setShockwaveFeedback({
-        ok: false,
-        message:
-          err instanceof Error
-            ? err.message
-            : "Falha ao aplicar onda de choque.",
-      });
+      if (!mountedRef.current) return;
+      if (activePoiIdRef.current === targetPoiId) {
+        setShockwaveFeedback({
+          ok: false,
+          message:
+            err instanceof Error
+              ? err.message
+              : "Falha ao aplicar onda de choque.",
+        });
+      }
     } finally {
-      setShockwaveBusy(null);
+      shockwaveBusyRef.current = false;
+      if (mountedRef.current) {
+        setShockwaveBusy(null);
+      }
     }
   };
 
@@ -377,6 +429,14 @@ export default function PoiInspectorDrawer({
             {loadingHistory && (
               <span className="font-mono text-[10px] text-cyan-400">
                 sync...
+              </span>
+            )}
+            {!loadingHistory && historyError && (
+              <span
+                className="font-mono text-[10px] text-amber-400"
+                title={historyError}
+              >
+                histórico indisponível
               </span>
             )}
           </div>

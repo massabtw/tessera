@@ -16,10 +16,19 @@ public static class Radix2Fft
         if (accel64 is { Length: > 0 })
         {
             int copyLen = Math.Min(WindowSize, accel64.Length);
+            double lastValid = 0.0;
             for (int i = 0; i < copyLen; i++)
             {
                 double v = accel64[i];
-                m[i] = double.IsFinite(v) ? v : 0.0;
+                double safe = double.IsFinite(v) ? Math.Clamp(v, -1e4, 1e4) : lastValid;
+                m[i] = safe;
+                lastValid = safe;
+            }
+
+            // DC-hold pad short arrays with the final sample to avoid injecting an artificial HPF step transient.
+            for (int i = copyLen; i < WindowSize; i++)
+            {
+                m[i] = lastValid;
             }
         }
 

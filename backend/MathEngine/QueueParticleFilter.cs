@@ -100,8 +100,9 @@ public sealed class QueueParticleFilter
                 double departureRate = len > 0.0 ? Math.Min(len, servers) * mu : 0.0;
 
                 int arrivals = SamplePoisson(arrivalRate * dt);
+                int maxQueueInt = (int)Math.Clamp(Math.Round(len), 0.0, int.MaxValue);
                 int departures = len > 0.0
-                    ? Math.Min((int)Math.Round(len), SamplePoisson(departureRate * dt))
+                    ? Math.Min(maxQueueInt, SamplePoisson(departureRate * dt))
                     : 0;
 
                 // Small birth-death exploration prevents particle collapse during rapid shockwaves.
@@ -114,20 +115,8 @@ public sealed class QueueParticleFilter
                 _penetration[i] = p;
 
                 // 3. Multi-modal log-likelihood weights.
-                int nQueue = (int)Math.Round(len);
-                double logLikUsers;
-                if (nQueue >= obsUsers && nQueue > 0)
-                {
-                    logLikUsers = LogFactorial(nQueue) - logObsUsersFact - LogFactorial(nQueue - obsUsers)
-                                  + obsUsers * Math.Log(p)
-                                  + (nQueue - obsUsers) * Math.Log(1.0 - p);
-                }
-                else
-                {
-                    double lambdaObs = Math.Max(0.15, len * p);
-                    logLikUsers = obsUsers * Math.Log(lambdaObs) - lambdaObs - logObsUsersFact
-                                  - 2.0 * Math.Max(0, obsUsers - nQueue);
-                }
+                int nQueue = (int)Math.Clamp(Math.Round(len), 0.0, int.MaxValue);
+                double logLikUsers = ComputeUserObservationLogLikelihood(nQueue, obsUsers, p, logObsUsersFact);
 
                 double expectedStepRate = Math.Min(len, servers) * mu;
                 double sigmaStep = Math.Max(0.75, 0.45 * servers * mu);
@@ -357,7 +346,33 @@ public sealed class QueueParticleFilter
             return k - 1;
         }
 
-        return Math.Max(0, (int)Math.Round(SampleNormal(lambda, Math.Sqrt(lambda))));
+        return (int)Math.Clamp(Math.Round(SampleNormal(lambda, Math.Sqrt(lambda))), 0.0, int.MaxValue);
+    }
+
+    public static double ComputeUserObservationLogLikelihood(int nQueue, int obsUsers, double p)
+    {
+        int cleanQueue = Math.Max(0, nQueue);
+        int cleanObs = Math.Max(0, obsUsers);
+        double safeP = double.IsFinite(p) ? Math.Clamp(p, 1e-6, 1.0 - 1e-6) : 0.22;
+        return ComputeUserObservationLogLikelihood(cleanQueue, cleanObs, safeP, LogFactorial(cleanObs));
+    }
+
+    private static double ComputeUserObservationLogLikelihood(int nQueue, int obsUsers, double p, double logObsUsersFact)
+    {
+        if (nQueue >= obsUsers)
+        {
+            if (nQueue == 0)
+            {
+                return 0.0;
+            }
+
+            return LogFactorial(nQueue) - logObsUsersFact - LogFactorial(nQueue - obsUsers)
+                   + obsUsers * Math.Log(p)
+                   + (nQueue - obsUsers) * Math.Log(1.0 - p);
+        }
+
+        // Continuous monotonic penalty strictly below the nQueue == obsUsers Binomial boundary.
+        return obsUsers * Math.Log(p) - 2.0 * (obsUsers - nQueue);
     }
 
     private static double LogFactorial(int n)

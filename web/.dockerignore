@@ -3,3 +3,9 @@ node_modules
 out
 .env*
 npm-debug.log*
+.git
+*.tsbuildinfo
+Dockerfile
+.dockerignore
+.DS_Store
+Thumbs.db

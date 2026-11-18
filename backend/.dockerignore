@@ -1,0 +1,10 @@
+bin/
+obj/
+*.db
+*.db-shm
+*.db-wal
+tessera.db*
+Dockerfile
+.dockerignore
+.vs/
+*.user

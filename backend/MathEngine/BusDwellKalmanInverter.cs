@@ -69,7 +69,7 @@ public sealed class BusDwellKalmanInverter
             }
 
             _estimatedPassengers = Math.Clamp(_estimatedPassengers, 0.0, maxPassengers);
-            int estimatedCount = (int)Math.Round(_estimatedPassengers);
+            int estimatedCount = (int)Math.Clamp(Math.Round(_estimatedPassengers), 0.0, int.MaxValue);
             double occupancyPercent = Math.Clamp((_estimatedPassengers / cap) * 100.0, 0.0, 130.0);
 
             return (Math.Round(occupancyPercent, 2), estimatedCount);
