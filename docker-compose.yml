@@ -1,0 +1,45 @@
+services:
+  tessera-backend:
+    image: mcr.microsoft.com/dotnet/sdk:8.0
+    container_name: tessera-backend
+    working_dir: /data
+    ports:
+      - "5080:5080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://0.0.0.0:5080
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      TESSERA_DB_PATH: /data/tessera.db
+    volumes:
+      - ./backend:/src:ro
+      - tessera-sqlite-data:/data
+    command: >
+      bash -c "rm -rf /tmp/tessera-src && mkdir -p /tmp/tessera-src && cp -r /src/. /tmp/tessera-src/ && rm -rf /tmp/tessera-src/bin /tmp/tessera-src/obj && dotnet run --project /tmp/tessera-src/Tessera.Api.csproj -c Release"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:5080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+    restart: unless-stopped
+
+  tessera-web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:5080
+    container_name: tessera-web
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:5080
+      PORT: "3000"
+    depends_on:
+      tessera-backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  tessera-sqlite-data:
+    driver: local

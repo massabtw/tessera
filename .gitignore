@@ -1,0 +1,30 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+TestResults/
+*.trx
+
+# SQLite
+*.db
+*.db-shm
+*.db-wal
+tessera.db*
+
+# Node / Next.js
+node_modules/
+web/node_modules/
+web/.next/
+web/out/
+.next/
+
+# Environment & OS
+.env
+.env.local
+.env*.local
+.DS_Store
+Thumbs.db
+/~/
